@@ -1,8 +1,8 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BINS } from "@/lib/fab/core";
 import { highlightMask } from "@/lib/rag/tokenize";
-import type { KbDocType, KbDocument } from "@/lib/rag/types";
+import type { KbDocType, KbDocument, KbHit } from "@/lib/rag/types";
 import type { Report8D, ToolView } from "@/lib/agent/types";
 import { BinPareto, CommonalityChart, DataTable, EventTimeline, Figure, MetrologyChart, RadialProfile, Swatch, WaferYieldStrip } from "./charts";
 import { mdShort, pct } from "./format";
@@ -190,12 +190,15 @@ function Highlighted({ text, query }: { text: string; query: string }) {
 
 function KnowledgeView({ view }: { view: Extract<ToolView, { kind: "knowledge" }> }) {
   const [open, setOpen] = useState<string | null>(view.hits[0]?.chunkId ?? null);
+  const [reading, setReading] = useState<KbHit | null>(null);
   if (!view.hits.length) return <p className="text-xs text-muted">知识库里没有找到和「{view.query}」相关的内容。</p>;
   return (
     <div>
       <p className="mb-2.5 text-xs text-muted">
-        {view.mode === "hybrid" ? "关键词与语义混合检索，按融合分排序。" : "向量模型不可用，本次只用了关键词检索。"}
-        点开一条看原文，黄色是和查询重合的词。
+        {view.mode === "hybrid"
+          ? "关键词与语义混合检索，按融合分排序。右侧是这一段在两路检索里各排第几。"
+          : "向量模型不可用，本次只用了关键词检索。"}
+        点一条展开原文，黄色是和查询重合的词。
       </p>
       <div className="space-y-2">
         {view.hits.map((h, i) => {
@@ -206,65 +209,174 @@ function KnowledgeView({ view }: { view: Extract<ToolView, { kind: "knowledge" }
                 type="button"
                 onClick={() => setOpen(isOpen ? null : h.chunkId)}
                 aria-expanded={isOpen}
-                className="flex w-full flex-wrap items-baseline gap-x-2.5 gap-y-1 px-3.5 py-2.5 text-left"
+                className="flex w-full flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg px-3.5 py-2.5 text-left hover:bg-panel/60 focus-visible:outline-2 focus-visible:outline-ink/40"
               >
+                <Chevron open={isOpen} />
                 <DocTypeChip type={h.type} />
                 <span className="text-xs text-muted num">{h.docId}</span>
                 <h4 className="min-w-0 flex-1 text-[13px] font-semibold text-ink">{h.title}</h4>
                 <span className="text-xs text-ink-2">§{h.section}</span>
+                <span className="flex gap-1.5">
+                  <RankTag label="关键词" rank={h.bm25Rank} />
+                  {view.mode !== "keyword" && <RankTag label="语义" rank={h.vectorRank} />}
+                </span>
               </button>
               {isOpen && (
                 <div className="border-t border-line-soft px-3.5 pb-3 pt-2">
                   <p className="whitespace-pre-line text-xs leading-relaxed text-ink-2">
                     <Highlighted text={h.text} query={view.query} />
                   </p>
-                  <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted">
+                  <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-muted">
                     {h.date && <span>{h.date}</span>}
                     {h.pattern && (
                       <span>
                         {h.pattern}，Bin {h.bins?.join("、")}
                       </span>
                     )}
-                    <span>关键词排名 {h.bm25Rank ? <span className="num">#{h.bm25Rank}</span> : "未命中"}</span>
                     {h.similarity != null && (
                       <span>
-                        语义相似度 <span className="num">{h.similarity.toFixed(2)}</span>（第 <span className="num">{h.vectorRank}</span> 名）
+                        语义相似度 <span className="num">{h.similarity.toFixed(2)}</span>
                       </span>
                     )}
                     <span>
                       融合分 <span className="num">{h.score.toFixed(4)}</span>
                     </span>
-                  </p>
+                    <button
+                      type="button"
+                      onClick={() => setReading(h)}
+                      className="ml-auto rounded-md border border-line px-2.5 py-1 text-xs font-medium text-ink hover:bg-panel focus-visible:outline-2 focus-visible:outline-ink/40"
+                    >
+                      查看全文
+                    </button>
+                  </div>
                 </div>
               )}
             </article>
           );
         })}
       </div>
+      {reading && <DocumentDialog docId={reading.docId} section={reading.section} query={view.query} onClose={() => setReading(null)} />}
     </div>
   );
 }
 
-function DocumentView({ doc }: { doc: KbDocument }) {
+function Chevron({ open }: { open: boolean }) {
   return (
-    <article className="rounded-lg border border-line-soft bg-white">
+    <svg viewBox="0 0 12 12" aria-hidden className={`size-3 shrink-0 text-muted transition-transform ${open ? "rotate-90" : ""}`}>
+      <path d="M4.5 2.5 8 6l-3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+// 这一段在某一路检索里的名次；没进前 50 名就是「未命中」
+function RankTag({ label, rank }: { label: string; rank: number | null }) {
+  return (
+    <span
+      title={rank ? `${label}检索第 ${rank} 名` : `${label}检索没有命中`}
+      className="rounded border border-line-soft bg-paper px-1.5 py-px text-[11px] text-ink-2"
+    >
+      {label} {rank ? <span className="num font-medium text-ink">#{rank}</span> : "未命中"}
+    </span>
+  );
+}
+
+// 同一篇文档只取一次，再点开直接用缓存
+const docCache = new Map<string, Promise<KbDocument>>();
+function fetchDocument(id: string) {
+  let p = docCache.get(id);
+  if (!p) {
+    p = fetch(`/api/kb/${encodeURIComponent(id)}`).then(async (r) => {
+      if (!r.ok) throw new Error(r.status === 404 ? `知识库里没有 ${id}` : `加载失败（HTTP ${r.status}），稍后再试`);
+      return (await r.json()) as KbDocument;
+    });
+    p.catch(() => docCache.delete(id));
+    docCache.set(id, p);
+  }
+  return p;
+}
+
+// 「查看全文」弹窗：用浏览器原生 <dialog>，自带 Esc 关闭、遮罩和焦点管理
+function DocumentDialog({ docId, section, query, onClose }: { docId: string; section: string; query: string; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [state, setState] = useState<{ doc?: KbDocument; error?: string }>({});
+  useEffect(() => {
+    ref.current?.showModal();
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    fetchDocument(docId).then(
+      (doc) => alive && setState({ doc }),
+      (err: Error) => alive && setState({ error: err.message }),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [docId]);
+  return (
+    <dialog
+      ref={ref}
+      onClose={onClose}
+      onClick={(e) => e.target === ref.current && ref.current.close()}
+      aria-label={`${docId} 全文`}
+      className="m-auto max-h-[85vh] w-[min(760px,calc(100vw-2rem))] overflow-hidden rounded-xl bg-transparent p-0 backdrop:bg-ink/40"
+    >
+      <div className="flex max-h-[85vh] flex-col overflow-hidden rounded-xl bg-white shadow-xl">
+        {state.doc ? (
+          <DocumentView doc={state.doc} query={query} focus={section} onClose={() => ref.current?.close()} />
+        ) : (
+          <div className="flex items-center justify-between gap-4 px-4 py-6 text-xs">
+            <span className={state.error ? "text-critical" : "text-muted"}>{state.error ?? `正在打开 ${docId}…`}</span>
+            <button type="button" autoFocus onClick={() => ref.current?.close()} className="rounded-md border border-line px-2.5 py-1 font-medium text-ink hover:bg-panel">
+              关闭
+            </button>
+          </div>
+        )}
+      </div>
+    </dialog>
+  );
+}
+
+// 整篇文档。Agent 调用 read_kb_document 时直接显示；在弹窗里显示时会标出命中的章节并滚到那里
+function DocumentView({ doc, query, focus, onClose }: { doc: KbDocument; query?: string; focus?: string; onClose?: () => void }) {
+  const focusRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    focusRef.current?.scrollIntoView({ block: "start" });
+  }, [doc]);
+  return (
+    <article className={onClose ? "flex min-h-0 flex-col" : "rounded-lg border border-line-soft bg-white"}>
       <header className="border-b border-line-soft px-4 py-3">
         <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
           <DocTypeChip type={doc.type} />
           <span className="text-xs text-muted num">{doc.id}</span>
           <h4 className="min-w-0 flex-1 text-sm font-semibold text-ink">{doc.title}</h4>
+          {onClose && (
+            <button
+              type="button"
+              autoFocus
+              onClick={onClose}
+              className="self-center rounded-md border border-line px-2.5 py-1 text-xs font-medium text-ink hover:bg-panel focus-visible:outline-2 focus-visible:outline-ink/40"
+            >
+              关闭
+            </button>
+          )}
         </div>
         <p className="mt-1 text-xs text-muted">
           {[doc.date, doc.module, doc.pattern && `${doc.pattern}，Bin ${doc.bins?.join("、")}`, doc.yieldImpact].filter(Boolean).join("，")}
         </p>
       </header>
-      <div className="max-h-[28rem] space-y-3 overflow-y-auto px-4 py-3">
-        {doc.sections.map((s) => (
-          <section key={s.heading}>
-            <h5 className="text-xs font-semibold text-ink">§{s.heading}</h5>
-            <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-ink-2">{s.text}</p>
-          </section>
-        ))}
+      <div className={`space-y-3 overflow-y-auto px-4 py-3 ${onClose ? "min-h-0 flex-1" : "max-h-[28rem]"}`}>
+        {doc.sections.map((s) => {
+          const hit = s.heading === focus;
+          return (
+            <section key={s.heading} ref={hit ? focusRef : undefined} className={hit ? "-mx-2 scroll-mt-3 rounded-md bg-amber-soft/50 px-2 py-1.5" : ""}>
+              <h5 className="text-xs font-semibold text-ink">
+                §{s.heading}
+                {hit && <span className="ml-2 font-normal text-warn">检索命中的章节</span>}
+              </h5>
+              <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-ink-2">{query ? <Highlighted text={s.text} query={query} /> : s.text}</p>
+            </section>
+          );
+        })}
       </div>
     </article>
   );

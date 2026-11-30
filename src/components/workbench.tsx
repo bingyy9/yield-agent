@@ -6,6 +6,7 @@ import type { AgentEvent, ToolView } from "@/lib/agent/types";
 import { pct } from "./format";
 import { RAMP_GRADIENT, MiniWafer, WaferMap, countBins, densityMax } from "./wafer";
 import { ReportCard, ToolViewBody, download } from "./views";
+import { AccessGate } from "./gate";
 
 export interface LotCard {
   id: string;
@@ -141,13 +142,19 @@ const SCENARIOS = [
 
 // ---------- 主界面 ----------
 
+const CODE_KEY = "fagent-access-code";
+
 export function Workbench({ lots }: { lots: LotCard[] }) {
   const [log, dispatch] = useReducer(reduce, { items: [], next: 1 });
   const [running, setRunning] = useState(false);
   const [mode, setMode] = useState<{ mode: "live" | "replay"; model: string } | null>(null);
-  // 默认离线回放；服务端配了模型 Key（liveModel 不为空）时，用户可以切到在线
+  // 默认离线回放；服务端配了模型 Key 和口令（liveModel 不为空）时，打开页面先弹口令框，输对了才切到在线
   const [live, setLive] = useState(false);
   const [liveModel, setLiveModel] = useState<string | null>(null);
+  const [liveReason, setLiveReason] = useState<"noKey" | "noCode" | null>(null);
+  // 输对的口令存在 sessionStorage：刷新页面不用重输，关掉标签页就清掉
+  const [code, setCode] = useState<string | null>(null);
+  const [gate, setGate] = useState<{ notice: string | null } | null>(null);
   const [input, setInput] = useState("");
   const [stageLot, setStageLot] = useState("N3B417");
   const [maps, setMaps] = useState<Record<string, MapsView>>({});
@@ -205,10 +212,20 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
         const res = await fetch("/api/agent", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ prompt: text, history: historyRef.current, turn: turnRef.current, live }),
+          body: JSON.stringify({ prompt: text, history: historyRef.current, turn: turnRef.current, live, code: live ? code : undefined }),
           signal: ctrl.signal,
         });
-        if (!res.ok || !res.body) throw new Error(`服务端返回 ${res.status}`);
+        if (!res.ok || !res.body) {
+          const d = (await res.json().catch(() => ({}))) as { error?: string };
+          // 口令失效（比如服务器上改了口令）：清掉存的口令，退回离线，重新弹口令框
+          if (res.status === 401) {
+            sessionStorage.removeItem(CODE_KEY);
+            setCode(null);
+            setLive(false);
+            setGate({ notice: d.error ?? "口令已失效，请重新输入。" });
+          }
+          throw new Error(d.error ?? `服务端返回 ${res.status}`);
+        }
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = "";
@@ -229,7 +246,7 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
         trace.outcome = ctrl.signal.aborted ? "aborted" : "error";
         if (ctrl.signal.aborted) dispatch({ type: "aborted" });
         else {
-          const message = `连接中断：${err instanceof Error ? err.message : String(err)}`;
+          const message = err instanceof TypeError ? `连接中断：${err.message}` : err instanceof Error ? err.message : String(err);
           trace.events.push({ type: "error", message, t: Date.now() - Date.parse(trace.startedAt) });
           dispatch({ type: "error", message });
         }
@@ -239,7 +256,7 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
         setRunning(false);
       }
     },
-    [running, live, onEvent],
+    [running, live, code, onEvent],
   );
 
   const reset = () => {
@@ -276,9 +293,32 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
   useEffect(() => {
     fetch("/api/agent")
       .then((r) => r.json())
-      .then((d: { liveModel: string | null }) => setLiveModel(d.liveModel))
+      .then((d: { liveModel: string | null; reason: "noKey" | "noCode" | null }) => {
+        setLiveModel(d.liveModel);
+        setLiveReason(d.reason);
+        if (!d.liveModel) return;
+        const saved = sessionStorage.getItem(CODE_KEY);
+        if (saved) {
+          setCode(saved);
+          setLive(true);
+        } else setGate({ notice: null });
+      })
       .catch(() => {});
   }, []);
+
+  const unlock = (c: string) => {
+    sessionStorage.setItem(CODE_KEY, c);
+    setCode(c);
+    setLive(true);
+    setGate(null);
+    inputRef.current?.focus();
+  };
+  // 页头点「在线」：已经输过口令就直接切，否则弹口令框
+  const pickLive = (v: boolean) => {
+    if (!v) setLive(false);
+    else if (code) setLive(true);
+    else setGate({ notice: null });
+  };
 
   // 流式输出时跟随到底部；用户主动上滚则停止跟随
   useEffect(() => {
@@ -310,7 +350,19 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
 
   return (
     <div className="flex min-h-dvh flex-col xl:h-dvh">
-      <Header live={live} setLive={setLive} liveModel={mode?.mode === "live" ? mode.model : liveModel} started={log.items.length > 0} onReset={reset} onExport={exportLog} />
+      {liveModel && (
+        <AccessGate
+          open={!!gate}
+          liveModel={liveModel}
+          notice={gate?.notice ?? null}
+          onUnlock={unlock}
+          onSkip={() => {
+            setGate(null);
+            setLive(false);
+          }}
+        />
+      )}
+      <Header live={live} setLive={pickLive} liveModel={mode?.mode === "live" ? mode.model : liveModel} liveReason={liveReason} started={log.items.length > 0} onReset={reset} onExport={exportLog} />
       <div className="relative h-0.5 overflow-hidden bg-transparent" aria-hidden>
         {running && <div className="agent-bar absolute inset-y-0 w-1/3 bg-amber" />}
       </div>
@@ -365,6 +417,7 @@ function Header({
   live,
   setLive,
   liveModel,
+  liveReason,
   started,
   onReset,
   onExport,
@@ -372,6 +425,7 @@ function Header({
   live: boolean;
   setLive: (v: boolean) => void;
   liveModel: string | null;
+  liveReason: "noKey" | "noCode" | null;
   started: boolean;
   onReset: () => void;
   onExport: () => void;
@@ -405,7 +459,7 @@ function Header({
         </div>
       </dl>
       <div className="ml-auto flex items-center gap-2">
-        <ModeSwitch live={live} setLive={setLive} liveModel={liveModel} locked={started} />
+        <ModeSwitch live={live} setLive={setLive} liveModel={liveModel} liveReason={liveReason} locked={started} />
         {started && (
           <>
             <button
@@ -427,7 +481,19 @@ function Header({
 }
 
 // 运行模式切换：两种模式的对话记录格式不同，调查开始后锁定，点「新调查」才能换
-function ModeSwitch({ live, setLive, liveModel, locked }: { live: boolean; setLive: (v: boolean) => void; liveModel: string | null; locked: boolean }) {
+function ModeSwitch({
+  live,
+  setLive,
+  liveModel,
+  liveReason,
+  locked,
+}: {
+  live: boolean;
+  setLive: (v: boolean) => void;
+  liveModel: string | null;
+  liveReason: "noKey" | "noCode" | null;
+  locked: boolean;
+}) {
   const lockHint = "调查进行中不能切换模式，先点「新调查」";
   const options = [
     {
@@ -442,8 +508,14 @@ function ModeSwitch({ live, setLive, liveModel, locked }: { live: boolean; setLi
       key: "live",
       on: live,
       label: liveModel ? `在线（${liveModel}）` : "在线",
-      blocked: !liveModel ? "服务端没有配置模型 API Key（ANTHROPIC_API_KEY 或 LLM_API_KEY），只能离线回放" : locked ? lockHint : null,
-      title: `调用 ${liveModel} 实时调查，由模型自主决定调用哪些工具，支持追问`,
+      blocked: !liveModel
+        ? liveReason === "noCode"
+          ? "服务端没有配置访问口令（ACCESS_CODE），在线模式已关闭，只能离线回放"
+          : "服务端没有配置模型 API Key（ANTHROPIC_API_KEY 或 LLM_API_KEY），只能离线回放"
+        : locked
+          ? lockHint
+          : null,
+      title: `调用 ${liveModel} 实时调查，由模型自主决定调用哪些工具，支持追问；需要访问口令`,
       pick: () => setLive(true),
     },
   ];

@@ -46,7 +46,14 @@ npm run dev        # http://localhost:3000
   | `glm` | `https://open.bigmodel.cn/api/paas/v4` | `glm-4.6` |
   | `hunyuan` | `https://api.hunyuan.cloud.tencent.com/v1` | `hunyuan-turbos-latest` |
 
-  页面打开时**默认都是离线回放**，不管配没配 Key。配了 Key 后，页头的「在线」才能点，切过去才会调大模型。调查开始后模式就锁定了，要换先点「新调查」。
+- **访问口令（在线模式必配）**：在线模式花的是真钱，必须再配一个口令，没配口令时在线模式关闭：
+
+  ```
+  ACCESS_CODE=你定的口令
+  LIVE_RATE_LIMIT=20         # 可选，同一个 IP 每小时最多几轮在线对话，默认 20
+  ```
+
+  配了 Key 和口令后，打开页面会先弹口令框：输对了进在线模式；也可以点「不用口令，使用离线回放」。服务端每次在线请求都会重新核对口令，并限制频率和对话记录长度（`src/lib/agent/access.ts`）。调查开始后模式就锁定了，要换先点「新调查」。
 
   配了两种 Key 时，「在线」用 Claude（`ANTHROPIC_API_KEY` 优先）。改完 `.env.local` 重启服务即可，不用重新构建。
 

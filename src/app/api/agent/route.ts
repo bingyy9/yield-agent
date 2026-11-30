@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { connection } from "next/server";
 import OpenAI from "openai";
+import { MAX_PROMPT_CHARS, accessConfigured, checkCode, checkHistory, clientIp, liveLimit, waitText } from "@/lib/agent/access";
 import { liveBackend } from "@/lib/agent/backend";
 import { COMPAT, runCompat } from "@/lib/agent/compat";
 import { LIVE_MODEL, runLive } from "@/lib/agent/live";
@@ -15,6 +16,8 @@ interface Body {
   turn?: number;
   /** 用户在页头选了「在线」才为 true；默认离线回放 */
   live?: boolean;
+  /** 在线模式的访问口令（页面打开时口令框里输入的） */
+  code?: string;
 }
 
 function describe(err: unknown) {
@@ -30,20 +33,32 @@ function describe(err: unknown) {
 }
 
 
-// 页面加载时问一次：在线模式能不能用、用的是哪个模型（null 表示服务端没配 Key，只能离线回放）
+// 页面加载时问一次：在线模式能不能用、用的是哪个模型
+// liveModel 为 null 表示服务端没配模型 Key 或没配口令（ACCESS_CODE），只能离线回放
 // connection() 让它每次请求时现算，而不是构建时就定死，这样改了 .env.local 只要重启、不用重新构建
 export async function GET() {
   await connection();
-  return Response.json({ liveModel: liveBackend()?.model ?? null });
+  const model = liveBackend()?.model ?? null;
+  return Response.json({ liveModel: accessConfigured() ? model : null, reason: !model ? "noKey" : !accessConfigured() ? "noCode" : null });
 }
 
 export async function POST(request: Request) {
-  const body = (await request.json()) as Body;
+  const body = (await request.json().catch(() => ({}))) as Body;
   const prompt = (body.prompt ?? "").trim();
   if (!prompt) return Response.json({ error: "prompt 不能为空" }, { status: 400 });
 
   // 默认离线回放；用户选了在线、并且服务端配了 Key，才调大模型
   const be = (body.live && liveBackend()) || { kind: "replay" as const, model: "离线回放" };
+
+  // 在线模式花的是真钱：先核对口令，再看长度和频率。这几道检查都在调模型之前，不通过就一分钱不花
+  if (be.kind !== "replay") {
+    if (!checkCode(body.code)) return Response.json({ error: "在线模式需要访问口令，口令不对或已失效，请重新输入。" }, { status: 401 });
+    if (prompt.length > MAX_PROMPT_CHARS) return Response.json({ error: `问题太长了，请控制在 ${MAX_PROMPT_CHARS} 字以内。` }, { status: 400 });
+    const bad = checkHistory(body.history);
+    if (bad) return Response.json({ error: bad }, { status: 400 });
+    const wait = liveLimit.take(clientIp(request));
+    if (wait) return Response.json({ error: `在线模式调用太频繁了，${waitText(wait)}后再试；也可以先切到离线回放。` }, { status: 429 });
+  }
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream({

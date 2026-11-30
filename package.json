@@ -10,7 +10,8 @@
     "deploy": "bash scripts/deploy.sh",
     "kb:build": "tsx scripts/build-kb.ts",
     "kb:check": "tsx scripts/build-kb.ts --check",
-    "kb:eval": "tsx scripts/eval-kb.ts"
+    "kb:eval": "tsx scripts/eval-kb.ts",
+    "eval:log": "tsx scripts/eval-log.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

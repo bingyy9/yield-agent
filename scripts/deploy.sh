@@ -20,7 +20,8 @@ echo "▶ 上传代码到 $HOST:$DIR"
 rsync -az --delete --exclude node_modules --exclude .next --exclude .env.local --exclude .git --exclude .DS_Store --exclude tsconfig.tsbuildinfo --exclude .cache ./ "$HOST:$DIR/"
 
 echo "▶ 服务器上安装依赖、检查知识库并预下载向量模型、构建、重启"
-ssh "$HOST" "cd $DIR && npm ci --no-audit --no-fund && npm run kb:check && npm run build && pm2 restart yield-agent --update-env"
+# ONNXRUNTIME_NODE_INSTALL=skip：onnxruntime-node 默认会去国外下载 CUDA（GPU）加速包，国内服务器下不动；我们只用 CPU，CPU 版已经打包在 npm 包里
+ssh "$HOST" "cd $DIR && ONNXRUNTIME_NODE_INSTALL=skip npm ci --no-audit --no-fund && npm run kb:check && npm run build && pm2 restart yield-agent --update-env"
 
 echo "▶ 冒烟测试"
 URL="http://${HOST#*@}"

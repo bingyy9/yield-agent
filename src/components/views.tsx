@@ -1,6 +1,8 @@
 "use client";
 import { useState } from "react";
 import { BINS } from "@/lib/fab/core";
+import { highlightMask } from "@/lib/rag/tokenize";
+import type { KbDocType, KbDocument } from "@/lib/rag/types";
 import type { Report8D, ToolView } from "@/lib/agent/types";
 import { BinPareto, CommonalityChart, DataTable, EventTimeline, Figure, MetrologyChart, RadialProfile, Swatch, WaferYieldStrip } from "./charts";
 import { mdShort, pct } from "./format";
@@ -32,8 +34,10 @@ export function ToolViewBody({ view, onSelectWafer, selected }: { view: ToolView
       return <EventTimeline events={view.events} from={view.from} to={view.to} />;
     case "metrology":
       return <MetrologyChart param={view.param} points={view.points} splitDate={view.splitDate} tool={view.tool} />;
-    case "cases":
-      return <CasesView cases={view.cases} />;
+    case "knowledge":
+      return <KnowledgeView view={view} />;
+    case "document":
+      return <DocumentView doc={view.doc} />;
     case "exposure":
       return <ExposureView view={view} />;
     case "report":
@@ -147,43 +151,122 @@ function PatternGallery({
   );
 }
 
-// ---------- FA 案例 ----------
+// ---------- 知识库检索 ----------
 
-function CasesView({ cases }: { cases: Extract<ToolView, { kind: "cases" }>["cases"] }) {
-  if (!cases.length) return <p className="text-xs text-muted">案例库里没有相似案例。</p>;
+const DOC_TYPE_STYLE: Record<KbDocType, string> = {
+  "8D案例": "bg-ink text-white",
+  SOP: "bg-[#dfe7ec] text-ink",
+  设备手册: "bg-line-soft text-ink-2",
+  失效机理: "border border-line text-ink-2",
+};
+
+function DocTypeChip({ type }: { type: KbDocType }) {
+  return <span className={`shrink-0 rounded px-1.5 py-px text-[10px] font-medium ${DOC_TYPE_STYLE[type]}`}>{type}</span>;
+}
+
+// 把命中查询词的字符标出来（和服务端 BM25 用同一套分词）
+function Highlighted({ text, query }: { text: string; query: string }) {
+  const mask = highlightMask(text, query);
+  const parts: { s: string; on: boolean }[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const last = parts.at(-1);
+    if (last && last.on === mask[i]) last.s += text[i];
+    else parts.push({ s: text[i], on: mask[i] });
+  }
   return (
-    <div className="space-y-3">
-      {cases.map((c, i) => (
-        <article key={c.id} className={`rounded-lg border px-3.5 py-3 ${i === 0 ? "border-ink/25 bg-white" : "border-line-soft"}`}>
-          <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <span className="text-xs text-muted num">{c.id}</span>
-            <h4 className="min-w-0 flex-1 text-[13px] font-semibold text-ink">{c.title}</h4>
-            <span className="flex items-center gap-2 text-xs text-ink-2">
-              相似度
-              <span className="relative inline-block h-1.5 w-14 rounded-full bg-line-soft">
-                <span className="absolute inset-y-0 left-0 rounded-full bg-ink" style={{ width: `${Math.min(1, c.relevance) * 100}%` }} />
-              </span>
-              <span className="num">{pct(Math.min(1, c.relevance), 0)}</span>
-            </span>
-          </header>
-          <p className="mt-1.5 text-xs text-muted">
-            {c.date}，{c.module}，{c.pattern}，Bin {c.bins.join("、")}，{c.yieldImpact}
-          </p>
-          {i === 0 && (
-            <dl className="mt-2 grid gap-1.5 text-xs leading-relaxed text-ink-2">
-              <div>
-                <dt className="inline font-medium text-ink">根因：</dt>
-                <dd className="inline">{c.rootCause}</dd>
-              </div>
-              <div>
-                <dt className="inline font-medium text-ink">当时的措施：</dt>
-                <dd className="inline">{c.fix}</dd>
-              </div>
-            </dl>
-          )}
-        </article>
-      ))}
+    <>
+      {parts.map((p, i) =>
+        p.on ? (
+          <mark key={i} className="rounded-[2px] bg-[#f3e3a6] px-px text-ink">
+            {p.s}
+          </mark>
+        ) : (
+          <span key={i}>{p.s}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+function KnowledgeView({ view }: { view: Extract<ToolView, { kind: "knowledge" }> }) {
+  const [open, setOpen] = useState<string | null>(view.hits[0]?.chunkId ?? null);
+  if (!view.hits.length) return <p className="text-xs text-muted">知识库里没有找到和「{view.query}」相关的内容。</p>;
+  return (
+    <div>
+      <p className="mb-2.5 text-xs text-muted">
+        {view.mode === "hybrid" ? "关键词与语义混合检索，按融合分排序。" : "向量模型不可用，本次只用了关键词检索。"}
+        点开一条看原文，黄色是和查询重合的词。
+      </p>
+      <div className="space-y-2">
+        {view.hits.map((h, i) => {
+          const isOpen = open === h.chunkId;
+          return (
+            <article key={h.chunkId} className={`rounded-lg border ${i === 0 ? "border-ink/25 bg-white" : "border-line-soft"}`}>
+              <button
+                type="button"
+                onClick={() => setOpen(isOpen ? null : h.chunkId)}
+                aria-expanded={isOpen}
+                className="flex w-full flex-wrap items-baseline gap-x-2.5 gap-y-1 px-3.5 py-2.5 text-left"
+              >
+                <DocTypeChip type={h.type} />
+                <span className="text-xs text-muted num">{h.docId}</span>
+                <h4 className="min-w-0 flex-1 text-[13px] font-semibold text-ink">{h.title}</h4>
+                <span className="text-xs text-ink-2">§{h.section}</span>
+              </button>
+              {isOpen && (
+                <div className="border-t border-line-soft px-3.5 pb-3 pt-2">
+                  <p className="whitespace-pre-line text-xs leading-relaxed text-ink-2">
+                    <Highlighted text={h.text} query={view.query} />
+                  </p>
+                  <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted">
+                    {h.date && <span>{h.date}</span>}
+                    {h.pattern && (
+                      <span>
+                        {h.pattern}，Bin {h.bins?.join("、")}
+                      </span>
+                    )}
+                    <span>关键词排名 {h.bm25Rank ? <span className="num">#{h.bm25Rank}</span> : "未命中"}</span>
+                    {h.similarity != null && (
+                      <span>
+                        语义相似度 <span className="num">{h.similarity.toFixed(2)}</span>（第 <span className="num">{h.vectorRank}</span> 名）
+                      </span>
+                    )}
+                    <span>
+                      融合分 <span className="num">{h.score.toFixed(4)}</span>
+                    </span>
+                  </p>
+                </div>
+              )}
+            </article>
+          );
+        })}
+      </div>
     </div>
+  );
+}
+
+function DocumentView({ doc }: { doc: KbDocument }) {
+  return (
+    <article className="rounded-lg border border-line-soft bg-white">
+      <header className="border-b border-line-soft px-4 py-3">
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+          <DocTypeChip type={doc.type} />
+          <span className="text-xs text-muted num">{doc.id}</span>
+          <h4 className="min-w-0 flex-1 text-sm font-semibold text-ink">{doc.title}</h4>
+        </div>
+        <p className="mt-1 text-xs text-muted">
+          {[doc.date, doc.module, doc.pattern && `${doc.pattern}，Bin ${doc.bins?.join("、")}`, doc.yieldImpact].filter(Boolean).join("，")}
+        </p>
+      </header>
+      <div className="max-h-[28rem] space-y-3 overflow-y-auto px-4 py-3">
+        {doc.sections.map((s) => (
+          <section key={s.heading}>
+            <h5 className="text-xs font-semibold text-ink">§{s.heading}</h5>
+            <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-ink-2">{s.text}</p>
+          </section>
+        ))}
+      </div>
+    </article>
   );
 }
 

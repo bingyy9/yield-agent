@@ -11,9 +11,10 @@ import {
 } from "../fab/analysis";
 import { BASELINE_YIELD, BINS, BinId, FAIL_BINS, STEP_BY_ID, TODAY, findTool } from "../fab/core";
 import { queryEvents } from "../fab/equipment";
-import { searchCases } from "../fab/knowledge";
 import { MetrologyParam, PARAM_META, queryMetrology } from "../fab/metrology";
 import { Wafer, allLots, getLot, testedLots } from "../fab/wafers";
+import { getDocument, listDocuments, searchKnowledge } from "../rag/search";
+import type { KbDocType } from "../rag/types";
 import type { Report8D, ToolView } from "./types";
 
 export interface ToolOutput {
@@ -303,20 +304,54 @@ const metrology = {
   },
 };
 
+const DOC_TYPES = ["8D案例", "SOP", "设备手册", "失效机理"] as const;
+
 const knowledge = {
   name: "search_fa_knowledge",
-  description: "检索历史失效分析（FA）与 8D 案例库，按关键词、空间模式和 Bin 匹配，返回根因与纠正措施。",
+  description:
+    "检索工厂知识库：历史 FA/8D 案例、SOP 与 OCAP 规范、设备手册、DRAM 失效机理。关键词和语义混合检索，可以用自然语言描述现象，返回最相关的若干段原文（文档编号、章节、正文）。需要整篇文档时再用 read_kb_document。",
   schema: z.object({
-    query: z.string().describe("关键词，空格分隔，如「刻蚀 聚焦环 边缘 数据保持」"),
-    pattern: z.string().optional().describe("空间模式，如 边缘环 / 划伤 / 中心团簇"),
-    bin: binIdSchema.optional(),
+    query: z.string().describe("要找什么，可以是关键词也可以是一句话，如「更换聚焦环后边缘 CD 收缩导致数据保持失效」"),
+    pattern: z.string().optional().describe("空间模式，如 边缘环 / 划伤 / 中心团簇；填了会优先返回同模式的 8D 案例"),
+    bin: binIdSchema.optional().describe("失效 Bin；填了会优先返回同 Bin 的 8D 案例"),
+    doc_type: z.enum(DOC_TYPES).optional().describe("只查某一类文档"),
   }),
-  run({ query, pattern, bin }: { query: string; pattern?: string; bin?: number }): ToolOutput {
-    const cases = searchCases(query, pattern, bin);
+  async run({ query, pattern, bin, doc_type }: { query: string; pattern?: string; bin?: number; doc_type?: KbDocType }): Promise<ToolOutput> {
+    const { mode, warning, hits } = await searchKnowledge({ query, pattern, bin, docType: doc_type });
     return {
-      forModel: { query, matches: cases },
-      view: { kind: "cases", query, cases },
-      summary: cases.length ? `${cases.length} 个相似案例，最相关 ${cases[0].id}（${pct(cases[0].relevance, 0)}）` : "没有找到相似案例",
+      forModel: {
+        query,
+        searchMode: mode === "hybrid" ? "关键词+语义混合检索" : "仅关键词检索",
+        ...(warning ? { warning } : {}),
+        hits: hits.map((h) => ({
+          cite: `[${h.docId} §${h.section}]`,
+          type: h.type,
+          title: h.title,
+          date: h.date,
+          ...(h.pattern ? { pattern: h.pattern, bins: h.bins } : {}),
+          text: h.text,
+        })),
+        hint: "引用知识库内容时注明出处，格式如 [FA-2025-031 §D4 根因分析]。片段不够时用 read_kb_document 读全文。",
+      },
+      view: { kind: "knowledge", query, mode, hits },
+      summary: hits.length ? `${hits.length} 段相关原文，最相关 ${hits[0].docId} §${hits[0].section}` : "知识库里没有找到相关内容",
+    };
+  },
+};
+
+const readDocument = {
+  name: "read_kb_document",
+  description: "按文档编号读取知识库里的整篇文档（如 FA-2025-031、SOP-ETCH-012），用于核对检索片段的上下文或查看完整的纠正措施与规范条款。",
+  schema: z.object({
+    doc_id: z.string().describe("文档编号，来自 search_fa_knowledge 的结果"),
+  }),
+  run({ doc_id }: { doc_id: string }): ToolOutput {
+    const doc = getDocument(doc_id);
+    if (!doc) throw new ToolError(`知识库里没有 ${doc_id}。现有文档：${listDocuments().map((d) => d.id).join("、")}`);
+    return {
+      forModel: doc,
+      view: { kind: "document", doc },
+      summary: `${doc.type} ${doc.id}，${doc.sections.length} 个章节`,
     };
   },
 };
@@ -424,7 +459,7 @@ const report = {
 };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const TOOLS: { name: string; description: string; schema: z.ZodObject<any>; run: (input: any) => ToolOutput }[] = [
+const TOOLS: { name: string; description: string; schema: z.ZodObject<any>; run: (input: any) => ToolOutput | Promise<ToolOutput> }[] = [
   listLots,
   lotSummary,
   waferMaps,
@@ -432,6 +467,7 @@ const TOOLS: { name: string; description: string; schema: z.ZodObject<any>; run:
   equipmentLog,
   metrology,
   knowledge,
+  readDocument,
   exposure,
   report,
 ];
@@ -456,7 +492,7 @@ export type ToolRun =
   | { ok: true; output: ToolOutput }
   | { ok: false; code: "INVALID_INPUT" | "UNKNOWN_TOOL" | "TOOL_ERROR"; message: string };
 
-export function runTool(name: string, input: unknown): ToolRun {
+export async function runTool(name: string, input: unknown): Promise<ToolRun> {
   const tool = TOOLS.find((t) => t.name === name);
   if (!tool) return { ok: false, code: "UNKNOWN_TOOL", message: `未知工具 ${name}` };
   const parsed = tool.schema.safeParse(input);
@@ -468,7 +504,7 @@ export function runTool(name: string, input: unknown): ToolRun {
     };
   }
   try {
-    return { ok: true, output: tool.run(parsed.data) };
+    return { ok: true, output: await tool.run(parsed.data) };
   } catch (err) {
     if (err instanceof ToolError) return { ok: false, code: "TOOL_ERROR", message: err.message };
     throw err;

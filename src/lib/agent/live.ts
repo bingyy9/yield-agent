@@ -74,7 +74,7 @@ export async function runLive(history: Msg[], emit: Emit, signal: AbortSignal) {
     for (const tu of toolUses) {
       emit({ type: "tool_call", id: tu.id, name: tu.name, input: tu.input });
       const t0 = Date.now();
-      const r = runTool(tu.name, tu.input);
+      const r = await runTool(tu.name, tu.input);
       const ms = Date.now() - t0;
       if (r.ok) {
         emit({ type: "tool_result", id: tu.id, name: tu.name, ok: true, summary: r.output.summary, view: r.output.view, ms });

@@ -7,10 +7,14 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "deploy": "bash scripts/deploy.sh"
+    "deploy": "bash scripts/deploy.sh",
+    "kb:build": "tsx scripts/build-kb.ts",
+    "kb:check": "tsx scripts/build-kb.ts --check",
+    "kb:eval": "tsx scripts/eval-kb.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
+    "@huggingface/transformers": "^4.3.2",
     "next": "16.4.6",
     "openai": "^7.65.0",
     "react": "19.3.0",

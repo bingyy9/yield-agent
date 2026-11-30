@@ -14,12 +14,13 @@ fi
 echo "▶ 本地类型检查和 lint"
 npx tsc --noEmit
 npm run lint --silent
+npm run kb:check --silent
 
 echo "▶ 上传代码到 $HOST:$DIR"
-rsync -az --delete --exclude node_modules --exclude .next --exclude .env.local --exclude .git --exclude .DS_Store --exclude tsconfig.tsbuildinfo ./ "$HOST:$DIR/"
+rsync -az --delete --exclude node_modules --exclude .next --exclude .env.local --exclude .git --exclude .DS_Store --exclude tsconfig.tsbuildinfo --exclude .cache ./ "$HOST:$DIR/"
 
-echo "▶ 服务器上安装依赖、构建、重启"
-ssh "$HOST" "cd $DIR && npm ci --no-audit --no-fund && npm run build && pm2 restart yield-agent --update-env"
+echo "▶ 服务器上安装依赖、检查知识库并预下载向量模型、构建、重启"
+ssh "$HOST" "cd $DIR && npm ci --no-audit --no-fund && npm run kb:check && npm run build && pm2 restart yield-agent --update-env"
 
 echo "▶ 冒烟测试"
 URL="http://${HOST#*@}"

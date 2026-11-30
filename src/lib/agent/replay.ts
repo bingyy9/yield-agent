@@ -3,6 +3,7 @@ import { sci } from "../sci";
 import { BINS, BinId, STEP_BY_ID, TODAY } from "../fab/core";
 import { allLots, getLot } from "../fab/wafers";
 import { runTool, type ToolOutput } from "./tools";
+import type { KbDocument, KbHit } from "../rag/types";
 import type { AgentEvent, ToolView } from "./types";
 
 type Emit = (e: AgentEvent) => void;
@@ -51,7 +52,7 @@ class Session {
     await sleep(260, this.signal);
     this.emit({ type: "tool_call", id, name, input });
     const t0 = Date.now();
-    const r = runTool(name, input);
+    const r = await runTool(name, input);
     await sleep(650 + Math.random() * 500, this.signal);
     if (!r.ok) {
       this.emit({ type: "tool_result", id, name, ok: false, summary: r.message, ms: Date.now() - t0 });
@@ -69,6 +70,14 @@ class Session {
     return { data: r.output.forModel as Json, output: r.output };
   }
 }
+
+// 知识库检索：返回界面上的命中列表（带文档编号、章节、类型），比 forModel 更方便取字段
+async function searchKb(s: Session, input: Record<string, unknown>): Promise<KbHit[]> {
+  const { output } = await s.tool("search_fa_knowledge", input);
+  return (output.view as Extract<ToolView, { kind: "knowledge" }>).hits;
+}
+
+const cite = (h: Pick<KbHit, "docId" | "section">) => `[${h.docId} §${h.section}]`;
 
 // ---------- 场景 A：存储节点刻蚀腔体边缘 CD 收缩 → Bin 7 边缘环 ----------
 
@@ -145,13 +154,28 @@ async function edgeRing(s: Session, lotId: string) {
       `CD 收缩只发生在边缘，和 Bin 7 边缘环的位置吻合：存储节点底部没有完全打开，电容不足，刷新周期内保持不住数据。查一下历史上有没有同样的案例。`,
   );
 
-  const kb = (await s.tool("search_fa_knowledge", { query: "刻蚀 聚焦环 边缘 CD 数据保持", pattern: "边缘环", bin: 7 })).data;
+  const hits = await searchKb(s, { query: "更换聚焦环后季化不足、未做边缘 CD 抽检即放行，边缘 CD 收缩导致数据保持失效", pattern: "边缘环", bin: 7 });
   if (s.aborted) return;
-  const c = kb.matches[0];
+  const c = hits.find((h) => h.type === "8D案例")!;
+  await s.say(`知识库里 ${c.docId}（${c.date.slice(0, 4)} 年）几乎是同一个故事：${c.title}。读一下全文，看当时的纠正措施后来落实到了哪里。`);
+  const doc = (await s.tool("read_kb_document", { doc_id: c.docId })).data as KbDocument;
+  if (s.aborted) return;
+  const d7 = doc.sections.find((x) => x.heading.startsWith("D7"));
+  const sopId = d7?.text.match(/SOP-[A-Z]+-\d+/)?.[0];
   await s.say(
-    `${c.id}（${c.date.slice(0, 4)} 年）几乎是同一个故事：${c.title}，当时受影响晶圆良率 ${c.yieldImpact.replace("受影响晶圆良率 ", "")}。` +
-      `当时的纠正措施是季化 ≥ 50 片、边缘 CD 列为复机必检项、换环后执行边缘调谐配方。这次的季化不足和漏检正是绕过了这两条。` +
-      `最后评估影响范围：${md(pmDate)} 以来这个腔体还处理过哪些批次。`,
+    `${doc.yieldImpact ? `当时受影响晶圆良率 ${doc.yieldImpact.replace("受影响晶圆良率 ", "")}。` : ""}` +
+      `纠正措施是季化 ≥ 50 片、边缘 CD 列为复机必检项、换环后执行边缘调谐配方 [${c.docId} §D5 纠正措施]` +
+      (sopId ? `，而且这些要求已经写进了 ${sopId} [${c.docId} §D7 预防措施]。查一下这份 SOP 对季化不足的豁免是怎么规定的。` : "。"),
+  );
+  let sopRule: KbHit | undefined;
+  if (sopId) {
+    sopRule = (await searchKb(s, { query: "聚焦环更换后复机认证季化片数不足能否豁免", doc_type: "SOP" })).find((h) => h.docId === sopId);
+    if (s.aborted) return;
+  }
+  await s.say(
+    (sopRule
+      ? `${cite(sopRule)} 写得很明确：季化不足 50 片的腔体一律不得放行，值班工程师无权豁免。这次只跑 25 片、没做边缘 CD 抽检就有条件放行，不是规范缺了条款，而是现行 SOP 被人工绕过了，所以预防措施要做成系统互锁，光改文件没用。`
+      : `这次的季化不足和漏检，正是绕过了当时定下的这两条。`) + `最后评估影响范围：${md(pmDate)} 以来这个腔体还处理过哪些批次。`,
   );
 
   const exp = (await s.tool("find_exposed_lots", { tool_id: top.tool, chamber: top.chamber, since: pmDate })).data;
@@ -183,7 +207,8 @@ async function edgeRing(s: Session, lotId: string) {
       `共性分析：${top.tool}/${top.chamber} 坏片 ${top.badWafers}/${top.wafers}，其余 ${pct(top.othersBadRate)}，p = ${sci(top.pValue)}（commonality_analysis）`,
       `设备日志：${pm.time} 更换聚焦环；${qual.time} 季化 25 片、未做边缘 CD 抽检即放行（query_equipment_log）`,
       `在线量测：PM 后 r=0.93 底部 CD ${after.mean["r=0.93"]} nm，PM 前 ${before.mean["r=0.93"]} nm，${after.outOfSpecWafers}/${after.n} 片超规格（query_inline_metrology）`,
-      `历史案例 ${c.id} 机理一致（search_fa_knowledge）`,
+      `历史案例：${cite(c)} 机理一致，${c.date.slice(0, 7)} 曾在 ETCH-05 A 发生（search_fa_knowledge、read_kb_document）`,
+      ...(sopRule ? [`现行规范：${cite(sopRule)} 季化不足 50 片不得放行，本次放行违反该条款（search_fa_knowledge）`] : []),
     ],
     d5_corrective: [
       `${top.tool} 腔体 ${top.chamber} 补足季化至 50 片，执行边缘调谐配方（edge tuning gas 比例 +8%），边缘 CD 回到 ≥ 36.5 nm 后复机`,
@@ -237,10 +262,17 @@ async function scratch(s: Session, lotId: string) {
   await s.say(
     `${top.chamber} 在 9 月 29 日之后的抽测片缺陷 ${bad.mean["总缺陷"]} 个/片，其中划伤类 ${bad.mean["划伤类"]} 个，超出上限 ${met.spec.usl}；同期其他研磨头都在 20~35 个。对照一下历史案例。`,
   );
-  const kb = (await s.tool("search_fa_knowledge", { query: "CMP 划伤 抛光垫 保持环", pattern: "划伤", bin: 6 })).data;
+  const hits = await searchKb(s, { query: "抛光垫寿命末期叠加保持环压力波动，晶圆出现弧形划伤", pattern: "划伤", bin: 6 });
   if (s.aborted) return;
-  const c = kb.matches[0];
-  await s.say(`${c.id} 是同一机理：${c.title}。确认影响范围，窗口是 9 月 29 日到 10 月 7 日换垫为止。`);
+  const c = hits.find((h) => h.type === "8D案例")!;
+  await s.say(`${c.docId} 是同一机理：${c.title}。当时就提议把抛光垫寿命上限下调到 90%，为什么这次 92% 的垫还在用？查一下现行 SOP。`);
+  const sopRule = (await searchKb(s, { query: "抛光垫寿命上限多少必须更换，保持环压力超限怎么处置", doc_type: "SOP" })).find((h) => h.section.includes("寿命"));
+  if (s.aborted) return;
+  await s.say(
+    (sopRule
+      ? `原因找到了：${cite(sopRule)} 现行硬上限仍是 100%，90% 只是预警，${c.docId} 的下调提议还在评审，没有生效。所以这次不是有人违规，是上次的教训没落地。`
+      : `上次的改进提议看起来没有落地。`) + `确认影响范围，窗口是 9 月 29 日到 10 月 7 日换垫为止。`,
+  );
   const exp = (await s.tool("find_exposed_lots", { tool_id: top.tool, chamber: top.chamber, since: "2026-09-29", until: "2026-10-07" })).data;
   if (s.aborted) return;
   const rep = await s.tool("publish_8d_report", {
@@ -255,14 +287,15 @@ async function scratch(s: Session, lotId: string) {
       `共性分析：${top.tool}/${top.chamber} 坏片 ${top.badWafers}/${top.wafers}，p = ${sci(top.pValue)}（commonality_analysis）`,
       `设备日志：抛光垫寿命 92%、两次保持环压力波动（query_equipment_log）`,
       `量测：窗口内划伤类缺陷 ${bad.mean["划伤类"]} 个/片（query_inline_metrology）`,
-      `历史案例 ${c.id}（search_fa_knowledge）`,
+      `历史案例：${cite(c)} 同一机理（search_fa_knowledge）`,
+      ...(sopRule ? [`现行规范：${cite(sopRule)} 寿命硬上限仍为 100%，${c.docId} 提出的 90% 尚在评审（search_fa_knowledge）`] : []),
     ],
-    d5_corrective: [`抛光垫寿命上限由 100% 下调至 90%`, `保持环压力波动纳入 SPC 互锁`],
+    d5_corrective: [`推动 ${c.docId} 遗留提议结案：抛光垫寿命硬上限由 100% 下调至 90% 并写入 SOP-CMP-005`, `保持环压力波动纳入 SPC 互锁`],
     d7_preventive: [`CMP 后 Surfscan 划伤类缺陷 > 50 自动扣留`, `膜片磨损检查加入每次换垫 PM 清单`],
     confidence: 0.86,
   });
   if (s.aborted) return;
-  await s.say(`8D 草稿已生成（${(rep.data as Json).reportId}）。这次影响只有 ${exp.totals.wafers} 片，换垫后已恢复；重点是把抛光垫寿命上限和保持环压力互锁落地，防止复发。`);
+  await s.say(`8D 草稿已生成（${(rep.data as Json).reportId}）。这次影响只有 ${exp.totals.wafers} 片，换垫后已恢复；这是 ${c.docId} 的教训第二次被踩中，重点是让 90% 寿命上限和保持环压力互锁真正写进 SOP。`);
 }
 
 // ---------- 场景 C：TiN 喷淋头堵塞 → Bin 4 中心团簇 ----------
@@ -293,10 +326,17 @@ async function center(s: Session, lotId: string) {
   if (s.aborted) return;
   const after = met.byGroup.find((g: Json) => g.group.startsWith(`${top.tool}/${top.chamber}`) && g.group.includes("起"));
   await s.say(`${top.chamber} 腔 10 月 13 日之后中心厚度只有 ${after.mean["中心"]} Å，低于下限 ${met.spec.lsl} Å，边缘 ${after.mean["r=0.93"]} Å 正常。中心偏薄与中心团簇吻合。查历史案例。`);
-  const kb = (await s.tool("search_fa_knowledge", { query: "TiN 喷淋头 中心 漏电", pattern: "中心团簇", bin: 4 })).data;
+  const hits = await searchKb(s, { query: "TiCl4 流量偏差告警后喷淋头中心堵塞，TiN 中心偏薄导致漏电", pattern: "中心团簇", bin: 4 });
   if (s.aborted) return;
-  const c = kb.matches[0];
-  await s.say(`${c.id}：${c.title}，机理一致。确认影响范围，窗口到 10 月 18 日换喷淋头为止。`);
+  const c = hits.find((h) => h.type === "8D案例")!;
+  await s.say(`${c.docId}：${c.title}，机理一致。这次两次 MFC 偏差都没停机，查一下现行 SOP 怎么规定。`);
+  const sopRule = (await searchKb(s, { query: "TiCl4 MFC 流量偏差超阈值是否停机", doc_type: "SOP" })).find((h) => h.section.includes("MFC"));
+  if (s.aborted) return;
+  await s.say(
+    (sopRule
+      ? `${cite(sopRule)}：偏差超过 ±3% 只告警、不自动停机，${c.docId} 提出的 MFC 互锁还在评审。规范本身就允许腔体带着告警继续生产。`
+      : `看起来 MFC 偏差只告警不停机。`) + `确认影响范围，窗口到 10 月 18 日换喷淋头为止。`,
+  );
   const exp = (await s.tool("find_exposed_lots", { tool_id: top.tool, chamber: top.chamber, since: "2026-10-13", until: "2026-10-18" })).data;
   if (s.aborted) return;
   const rep = await s.tool("publish_8d_report", {
@@ -311,10 +351,11 @@ async function center(s: Session, lotId: string) {
       `共性分析：${top.tool}/${top.chamber} 坏片 ${top.badWafers}/${top.wafers}，p = ${sci(top.pValue)}（commonality_analysis）`,
       `设备日志：两次 TiCl4 MFC 偏差，换喷淋头确认堵塞（query_equipment_log）`,
       `量测：中心 TiN 厚度 ${after.mean["中心"]} Å（query_inline_metrology）`,
-      `历史案例 ${c.id}（search_fa_knowledge）`,
+      `历史案例：${cite(c)} 同一机理（search_fa_knowledge）`,
+      ...(sopRule ? [`现行规范：${cite(sopRule)} MFC 偏差只告警不停机，互锁尚在评审（search_fa_knowledge）`] : []),
     ],
     d5_corrective: [`更换喷淋头并校准 MFC（已于 10 月 18 日完成）`],
-    d7_preventive: [`TiCl4 MFC 偏差 > 3% 设为互锁`, `TiN 厚度量测扩展为 13 点并监控中心/边缘比`],
+    d7_preventive: [`推动 ${c.docId} 遗留提议结案：TiCl4 MFC 偏差 > 3% 设为互锁并写入 SOP-DEP-008`, `TiN 厚度量测扩展为 13 点并监控中心/边缘比`],
     confidence: 0.88,
   });
   if (s.aborted) return;

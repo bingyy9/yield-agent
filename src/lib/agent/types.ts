@@ -1,7 +1,7 @@
 import type { CommonalityRow, PatternKind } from "../fab/analysis";
 import type { BinId } from "../fab/core";
 import type { EquipEvent } from "../fab/equipment";
-import type { FaCase } from "../fab/knowledge";
+import type { KbDocument, KbHit } from "../rag/types";
 import type { MetrologyParam, MetrologyPoint } from "../fab/metrology";
 
 export interface LotRow {
@@ -56,7 +56,8 @@ export type ToolView =
       splitDate: string | null;
       points: MetrologyPoint[];
     }
-  | { kind: "cases"; query: string; cases: (FaCase & { relevance: number })[] }
+  | { kind: "knowledge"; query: string; mode: "hybrid" | "keyword" | "vector"; hits: KbHit[] }
+  | { kind: "document"; doc: KbDocument }
   | {
       kind: "exposure";
       tool: string;

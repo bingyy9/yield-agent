@@ -4,11 +4,12 @@
 import { runTool } from "../src/lib/agent/tools";
 
 const [name = "list_lots", json = "{}"] = process.argv.slice(2);
-const r = runTool(name, JSON.parse(json));
-if (r.ok) {
-  console.log("summary（显示在工具卡片上的一句话）：", r.output.summary);
-  console.log("forModel（真正发给 Claude 的数据）：");
-  console.log(JSON.stringify(r.output.forModel, null, 2));
-} else {
-  console.log(`出错了 [${r.code}]：${r.message}`);
-}
+runTool(name, JSON.parse(json)).then((r) => {
+  if (r.ok) {
+    console.log("summary（显示在工具卡片上的一句话）：", r.output.summary);
+    console.log("forModel（真正发给 Claude 的数据）：");
+    console.log(JSON.stringify(r.output.forModel, null, 2));
+  } else {
+    console.log(`出错了 [${r.code}]：${r.message}`);
+  }
+});

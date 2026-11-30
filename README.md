@@ -60,10 +60,13 @@ npm run dev        # http://localhost:3000
 
 ## 目录
 
-- `src/lib/fab/`：模拟 fab，包括晶圆与 Bin 生成、设备与事件、量测、FA 案例库、统计分析
+- `src/lib/fab/`：模拟 fab，包括晶圆与 Bin 生成、设备与事件、量测、统计分析
+- `data/kb/`：知识库源文档（20 篇 Markdown：8D 案例、SOP、设备手册、失效机理）；`data/kb-index.json` 是构建好的检索索引
+- `src/lib/rag/`：知识库检索，BM25 关键词 + 本地向量模型 `bge-small-zh-v1.5` 混合检索，用 RRF 融合（不需要向量数据库，也不需要 API Key）
 - `src/lib/agent/`：工具定义（zod 校验）、在线循环（`live.ts` 接 Claude，`compat.ts` 接国产模型）、离线回放
 - `src/app/api/agent/route.ts`：以 NDJSON 流式输出 Agent 事件
 - `src/components/`：工作台界面、晶圆图、图表
 - `scripts/try-tool.ts`：在命令行直接调用某个工具，看它返回给模型的数据，例如 `npx tsx scripts/try-tool.ts get_lot_summary '{"lot_id":"N3B417"}'`
-- `docs/学习指南.md`：零基础学习指南
+- 知识库命令：`npm run kb:build` 改完文档后重建索引；`npm run kb:check` 检查索引是否最新并预下载向量模型；`npm run kb:eval` 对比关键词、向量、混合三种检索的命中率
+- `docs/学习指南.md`：零基础学习指南（RAG 的技术选型与理由见第 5 章）
 - `docs/部署指南.md`：部署到国内云服务器（Nginx + pm2，离线回放或国产模型在线模式）

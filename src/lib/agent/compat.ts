@@ -143,7 +143,7 @@ export async function runCompat(history: Msg[], emit: Emit, signal: AbortSignal)
       }
       emit({ type: "tool_call", id: c.id, name: c.name, input });
       const t0 = Date.now();
-      const r = runTool(c.name, input);
+      const r = await runTool(c.name, input);
       const ms = Date.now() - t0;
       if (r.ok) {
         emit({ type: "tool_result", id: c.id, name: c.name, ok: true, summary: r.output.summary, view: r.output.view, ms });

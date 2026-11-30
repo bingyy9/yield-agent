@@ -93,7 +93,7 @@ const STEPS: { label: string; tools: string[] }[] = [
   { label: "设备共性分析", tools: ["commonality_analysis"] },
   { label: "核对设备日志", tools: ["query_equipment_log"] },
   { label: "在线量测佐证", tools: ["query_inline_metrology"] },
-  { label: "比对历史案例", tools: ["search_fa_knowledge"] },
+  { label: "比对历史案例", tools: ["search_fa_knowledge", "read_kb_document"] },
   { label: "评估影响范围", tools: ["find_exposed_lots"] },
   { label: "起草 8D 报告", tools: ["publish_8d_report"] },
 ];

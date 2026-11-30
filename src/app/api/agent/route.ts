@@ -5,6 +5,7 @@ import { MAX_PROMPT_CHARS, accessConfigured, checkCode, checkHistory, clientIp, 
 import { liveBackend } from "@/lib/agent/backend";
 import { COMPAT, runCompat } from "@/lib/agent/compat";
 import { LIVE_MODEL, runLive } from "@/lib/agent/live";
+import { Meter } from "@/lib/agent/pricing";
 import { runReplay } from "@/lib/agent/replay";
 import type { AgentEvent } from "@/lib/agent/types";
 
@@ -71,18 +72,43 @@ export async function POST(request: Request) {
         }
       };
       emit({ type: "mode", mode: be.kind === "replay" ? "replay" : "live", model: be.model });
+      // 计价器：每调一次模型记一笔，结束时把总账发给页面、写进服务器日志
+      const meter = new Meter(be.model);
+      const t0 = Date.now();
+      let outcome: "done" | "error" | "aborted" = "done";
       try {
         if (be.kind === "claude") {
           const history = [...((body.history ?? []) as Anthropic.Beta.BetaMessageParam[]), { role: "user" as const, content: prompt }];
-          await runLive(history, emit, request.signal);
+          await runLive(history, emit, request.signal, meter);
         } else if (be.kind === "compat") {
           const history = [...((body.history ?? []) as OpenAI.Chat.Completions.ChatCompletionMessageParam[]), { role: "user" as const, content: prompt }];
-          await runCompat(history, emit, request.signal);
+          await runCompat(history, emit, request.signal, meter);
         } else {
           await runReplay(prompt, body.turn ?? 0, emit, request.signal);
         }
       } catch (err) {
         if (!request.signal.aborted) emit({ type: "error", message: describe(err) });
+        outcome = "error";
+      }
+      if (request.signal.aborted) outcome = "aborted";
+      const usage = meter.event();
+      emit(usage);
+      // 只记在线模式：离线回放不花钱。一行一条 JSON，pm2 logs 里 grep "[usage]" 就能看到每次调查的成本
+      if (be.kind !== "replay") {
+        console.log(
+          "[usage] " +
+            JSON.stringify({
+              time: new Date().toISOString(),
+              ip: clientIp(request),
+              turn: body.turn ?? 0,
+              prompt: prompt.slice(0, 60),
+              outcome,
+              seconds: Math.round((Date.now() - t0) / 100) / 10,
+              ...usage,
+              type: undefined,
+              cny: usage.cny === null ? null : Math.round(usage.cny * 1e4) / 1e4,
+            }),
+        );
       }
       emit({ type: "done" });
       try {

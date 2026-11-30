@@ -1,6 +1,7 @@
 // 在线模式：Claude 手写工具循环（流式 + 自适应思考 + 服务端降级）。
 import Anthropic from "@anthropic-ai/sdk";
 import { SYSTEM_PROMPT } from "./prompt";
+import type { Meter } from "./pricing";
 import { ledgerFromMessages } from "./review";
 import { runTool, toolDefinitions } from "./tools";
 import type { AgentEvent } from "./types";
@@ -19,7 +20,12 @@ function isToolJsonError(err: unknown) {
   );
 }
 
-export async function runLive(history: Msg[], emit: Emit, signal: AbortSignal) {
+// Claude 的 usage：input_tokens 只算没命中缓存的部分，缓存读、缓存写单独给
+function tokensOf(u: { input_tokens?: number | null; output_tokens?: number | null; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null }) {
+  return { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cacheHit: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0 };
+}
+
+export async function runLive(history: Msg[], emit: Emit, signal: AbortSignal, meter: Meter) {
   const client = new Anthropic();
   const messages: Msg[] = [...history];
   const tools = toolDefinitions();
@@ -27,6 +33,8 @@ export async function runLive(history: Msg[], emit: Emit, signal: AbortSignal) {
   for (let turn = 0; turn < MAX_TURNS; turn++) {
     let message: Anthropic.Beta.BetaMessage | null = null;
     for (let attempt = 0; attempt < 3 && !message; attempt++) {
+      // 边收边记：正常结束用 finalMessage 里的准数；中途停止或出错时，至少把已经收到的部分记上
+      let partial: { model: string; tokens: ReturnType<typeof tokensOf> } | null = null;
       try {
         const stream = client.beta.messages.stream(
           {
@@ -44,13 +52,22 @@ export async function runLive(history: Msg[], emit: Emit, signal: AbortSignal) {
         stream.on("thinking", (delta) => emit({ type: "thinking", delta }));
         stream.on("text", (delta) => emit({ type: "text", delta }));
         stream.on("streamEvent", (event) => {
+          if (event.type === "message_start") partial = { model: event.message.model, tokens: tokensOf(event.message.usage) };
+          if (event.type === "message_delta" && partial) partial.tokens.output = event.usage.output_tokens ?? partial.tokens.output;
           if (event.type !== "content_block_start") return;
           const block = event.content_block;
           if (block.type === "tool_use") emit({ type: "tool_start", id: block.id, name: block.name });
           if (block.type === "fallback") emit({ type: "fallback", from: block.from.model, to: block.to.model });
         });
         message = await stream.finalMessage();
+        // 按实际干活的模型计价：触发降级时 message.model 是备用模型
+        meter.add(message.model, tokensOf(message.usage));
       } catch (err) {
+        if (partial) {
+          const p = partial as { model: string; tokens: ReturnType<typeof tokensOf> };
+          meter.add(p.model, p.tokens);
+        }
+        meter.incomplete ||= !isToolJsonError(err);
         // 只有工具参数 JSON 无法解析时才重试；API 类错误（鉴权、限流等）直接抛出
         if (!isToolJsonError(err) || attempt === 2) throw err;
       }

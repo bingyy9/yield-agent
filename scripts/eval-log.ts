@@ -37,6 +37,11 @@ interface LogEvent {
   from?: string;
   to?: string;
   message?: string;
+  // usage 事件（每轮结束时一条）：token 用量和估算花费
+  calls?: number;
+  total?: number;
+  cny?: number | null;
+  incomplete?: boolean;
 }
 interface LogTurn {
   turn: number;
@@ -197,6 +202,8 @@ interface Result {
   calls: Call[];
   idealCalls: number | null;
   seconds: number;
+  /** 所有轮加起来的 token 和花费；日志里没有 usage 事件（旧日志）时为 null，cny 为 null 表示有一轮没单价 */
+  cost: { tokens: number; cny: number | null; incomplete: boolean } | null;
   publishAt: number | null;
   sections: Section[];
   total: number;
@@ -596,7 +603,15 @@ async function evaluate(file: string): Promise<Result> {
   if (!live) warnings.push("这是离线回放的日志：按预置路线调用工具，可以当作满分参考线。");
 
   const caseLabel = rule ? `${lot} → ${rule.tool} 腔体 ${rule.chamber}，${rule.from} 起${rule.to ? `、${rule.to} 止` : ""}` : `${lot ?? "（没有批次号）"} → 无预设根因`;
-  return { file, model, live, prompt, caseLabel, calls, idealCalls, seconds, publishAt, sections, total, grade, warnings };
+  const usages = log.turns.flatMap((t) => t.events.filter((e) => e.type === "usage"));
+  const cost = live && usages.length
+    ? {
+        tokens: usages.reduce((a, u) => a + (u.total ?? 0), 0),
+        cny: usages.every((u) => typeof u.cny === "number") ? usages.reduce((a, u) => a + (u.cny ?? 0), 0) : null,
+        incomplete: usages.length < log.turns.length || usages.some((u) => u.incomplete),
+      }
+    : null;
+  return { file, model, live, prompt, caseLabel, calls, idealCalls, seconds, cost, publishAt, sections, total, grade, warnings };
 }
 
 // ---------- 输出 ----------
@@ -622,6 +637,7 @@ function printCard(r: Result) {
   console.log(`标准答案  ${r.caseLabel}`);
   const pub = r.publishAt !== null ? `，第 ${r.publishAt.toFixed(1)} 秒发布报告` : "，没有发布报告";
   console.log(`用时      ${r.seconds.toFixed(1)} 秒${pub}；工具调用 ${r.calls.length} 次${r.idealCalls ? `（回放 ${r.idealCalls} 次）` : ""}`);
+  if (r.cost) console.log(`花费      ${costText(r.cost)}${r.cost.incomplete ? dim("（有一轮中途停止或没记用量，只算「至少」）") : ""}`);
   console.log(bold(`\n总分  ${gradeColor(`${r.total} / 100  ${r.grade}`)}`));
 
   for (const s of r.sections) {
@@ -646,8 +662,11 @@ function printCard(r: Result) {
   }
 }
 
+const yuan = (x: number) => `¥${x.toFixed(x >= 1 ? 2 : x >= 0.01 ? 3 : 4)}`;
+const costText = (c: NonNullable<Result["cost"]>) => `${c.tokens.toLocaleString("en-US")} token${c.cny === null ? "（没有单价）" : `，约 ${yuan(c.cny)}`}`;
+
 function printTable(rs: Result[]) {
-  const cols = ["日志", "模型", "总分", ...rs[0].sections.map((s) => s.name), "调用", "用时"];
+  const cols = ["日志", "模型", "总分", ...rs[0].sections.map((s) => s.name), "调用", "用时", "花费"];
   const rows = rs.map((r) => [
     path.basename(r.file).replace(/^fagent-log-/, ""),
     r.live ? r.model : "离线回放",
@@ -655,6 +674,7 @@ function printTable(rs: Result[]) {
     ...r.sections.map((s) => (s.score === null ? "-" : `${fmt(s.score)}/${s.max}`)),
     String(r.calls.length),
     `${r.seconds.toFixed(0)}s`,
+    !r.cost ? "-" : r.cost.cny === null ? `${Math.round(r.cost.tokens / 1000)}k tok` : yuan(r.cost.cny),
   ]);
   const w = cols.map((c, i) => Math.max(width(c), ...rows.map((row) => width(row[i]))));
   console.log(bold("\n══ 对比 ══"));

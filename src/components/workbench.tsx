@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type Rea
 import { ALL_BINS, BASELINE_YIELD, BINS, PRODUCT, TODAY, type BinId } from "@/lib/fab/core";
 import { TOOL_LABELS } from "@/lib/agent/labels";
 import type { AgentEvent, ToolView } from "@/lib/agent/types";
-import { pct } from "./format";
+import { pct, tokens, yuan } from "./format";
 import { RAMP_GRADIENT, MiniWafer, WaferMap, countBins, densityMax } from "./wafer";
 import { ReportCard, ToolViewBody, download } from "./views";
 import { AccessGate } from "./gate";
@@ -28,7 +28,10 @@ type Item =
   | { key: number; kind: "text"; text: string }
   | { key: number; kind: "thinking"; text: string }
   | { key: number; kind: "tool"; id: string; name: string; input?: unknown; status: "running" | "ok" | "error"; summary?: string; view?: ToolView; ms?: number }
-  | { key: number; kind: "notice"; text: string; tone: "info" | "error" };
+  | { key: number; kind: "notice"; text: string; tone: "info" | "error" }
+  | { key: number; kind: "usage"; usage: UsageEvent; session: { runs: number; total: number; cny: number | null } | null };
+
+type UsageEvent = Extract<AgentEvent, { type: "usage" }>;
 
 interface LogState {
   items: Item[];
@@ -72,6 +75,17 @@ function reduce(s: LogState, a: Action): LogState {
       return push({ kind: "notice", tone: "info", text: `主模型 ${a.from} 暂时不可用，已切换到 ${a.to} 继续。` });
     case "error":
       return push({ kind: "notice", tone: "error", text: a.message });
+    case "usage": {
+      // 本页里所有调用过模型的调查加起来（离线回放不算），超过一次才显示累计
+      const runs = [...s.items.flatMap((x) => (x.kind === "usage" && x.usage.calls > 0 ? [x.usage] : [])), ...(a.calls > 0 ? [a] : [])];
+      const session =
+        runs.length > 1
+          ? { runs: runs.length, total: runs.reduce((n, u) => n + u.total, 0), cny: runs.every((u) => u.cny !== null) ? runs.reduce((n, u) => n + u.cny!, 0) : null }
+          : null;
+      const { type: _t, ...usage } = a;
+      void _t;
+      return push({ kind: "usage", usage: { type: "usage", ...usage }, session });
+    }
     case "aborted":
       return {
         ...s,
@@ -868,8 +882,49 @@ function Log({ items, running, onSelectWafer, selected }: { items: Item[]; runni
             );
           case "tool":
             return <ToolCard key={it.key} item={it} step={steps.get(it.key)!} onSelectWafer={onSelectWafer} selected={selected} />;
+          case "usage":
+            return <UsageLine key={it.key} usage={it.usage} session={it.session} />;
         }
       })}
+    </div>
+  );
+}
+
+// 每次调查结束时的一行小字：本次用了多少 token、约多少钱；点开看明细
+function UsageLine({ usage: u, session }: { usage: UsageEvent; session: Extract<Item, { kind: "usage" }>["session"] }) {
+  const [open, setOpen] = useState(false);
+  if (u.calls === 0) return <p className="text-xs text-muted">离线回放：没有调用模型，花费 ¥0</p>;
+  const cost = u.cny === null ? "没有这个模型的单价，算不出金额（可在 .env.local 配 PRICE_INPUT / PRICE_OUTPUT）" : `约 ${yuan(u.cny)}`;
+  const rows: [string, number][] = [
+    ["输入", u.input],
+    ["缓存命中", u.cacheHit],
+    ["缓存写入", u.cacheWrite],
+    ["输出（含思考）", u.output],
+  ];
+  return (
+    <div className="text-xs text-muted">
+      <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} className="flex items-center gap-1.5 text-left hover:text-ink-2">
+        <span>
+          本次用了 {tokens(u.total)} 个 token，{cost}
+          {u.incomplete && "（中途停止或出错，最后一步的用量可能没算进来）"}
+        </span>
+        <span className={`transition-transform ${open ? "rotate-90" : ""}`}>›</span>
+      </button>
+      {open && (
+        <div className="mt-1.5 space-y-0.5 border-l-2 border-line pl-3 text-ink-2">
+          <p>
+            {u.model} · 调用模型 {u.calls} 次
+          </p>
+          <p>{rows.filter(([, n]) => n > 0).map(([k, n]) => `${k} ${tokens(n)}`).join("，")}</p>
+          {session && (
+            <p>
+              本页累计 {session.runs} 次调查：{tokens(session.total)} 个 token
+              {session.cny !== null && `，约 ${yuan(session.cny)}`}
+            </p>
+          )}
+          <p className="text-muted">金额按代码里的参考单价估算，以模型平台账单为准。</p>
+        </div>
+      )}
     </div>
   );
 }

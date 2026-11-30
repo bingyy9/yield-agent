@@ -2,6 +2,7 @@
 // 发出的事件和 live.ts 完全一样，界面不需要区分用的是哪家模型。
 import OpenAI from "openai";
 import { SYSTEM_PROMPT } from "./prompt";
+import type { Meter } from "./pricing";
 import { ledgerFromMessages } from "./review";
 import { runTool, toolDefinitions } from "./tools";
 import type { AgentEvent } from "./types";
@@ -49,8 +50,16 @@ function openaiTools(): OpenAI.Chat.Completions.ChatCompletionTool[] {
   }));
 }
 
+// OpenAI 兼容接口的 usage：prompt_tokens 是全部输入（含命中缓存的部分），命中多少各家写法不同——
+// DeepSeek 放在 prompt_cache_hit_tokens，通义千问 / GLM 等按 OpenAI 标准放在 prompt_tokens_details.cached_tokens
+type CompatUsage = OpenAI.CompletionUsage & { prompt_cache_hit_tokens?: number };
+function tokensOf(u: CompatUsage) {
+  const hit = u.prompt_cache_hit_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0;
+  return { input: Math.max(0, u.prompt_tokens - hit), cacheHit: hit, output: u.completion_tokens };
+}
+
 /** 调一次模型，返回这一步的完整回复；流式时边收边发 text / thinking / tool_start 事件。 */
-async function step(client: OpenAI, messages: Msg[], emit: Emit, signal: AbortSignal) {
+async function step(client: OpenAI, messages: Msg[], emit: Emit, signal: AbortSignal, meter: Meter) {
   const cfg = COMPAT!;
   const body = {
     model: cfg.model,
@@ -64,7 +73,12 @@ async function step(client: OpenAI, messages: Msg[], emit: Emit, signal: AbortSi
   let finish: string | null = null;
 
   if (!cfg.stream) {
-    const res = await client.chat.completions.create({ ...body, stream: false }, { signal });
+    const res = await client.chat.completions.create({ ...body, stream: false }, { signal }).catch((err) => {
+      meter.incomplete = true;
+      throw err;
+    });
+    if (res.usage) meter.add(res.model || cfg.model, tokensOf(res.usage));
+    else meter.incomplete = true;
     const choice = res.choices[0];
     const msg = choice.message as typeof choice.message & { reasoning_content?: string };
     reasoning = msg.reasoning_content ?? "";
@@ -78,44 +92,55 @@ async function step(client: OpenAI, messages: Msg[], emit: Emit, signal: AbortSi
     }
     finish = choice.finish_reason;
   } else {
-    const stream = await client.chat.completions.create({ ...body, stream: true }, { signal });
-    for await (const chunk of stream) {
-      const choice = chunk.choices[0];
-      if (!choice) continue;
-      const delta = choice.delta as typeof choice.delta & { reasoning_content?: string };
-      if (delta.reasoning_content) {
-        reasoning += delta.reasoning_content;
-        emit({ type: "thinking", delta: delta.reasoning_content });
-      }
-      if (delta.content) {
-        text += delta.content;
-        emit({ type: "text", delta: delta.content });
-      }
-      // 工具调用按 index 分片到达：第一片带 id 和工具名，后面的片只补 arguments
-      for (const tc of delta.tool_calls ?? []) {
-        const i = tc.index ?? calls.length;
-        if (!calls[i]) {
-          calls[i] = { id: tc.id ?? `call_${Date.now()}_${i}`, name: tc.function?.name ?? "", args: "" };
-          if (calls[i].name) emit({ type: "tool_start", id: calls[i].id, name: calls[i].name });
-        } else if (!calls[i].name && tc.function?.name) {
-          calls[i].name = tc.function.name;
-          emit({ type: "tool_start", id: calls[i].id, name: calls[i].name });
+    // include_usage：让接口在流的最后多发一片，里面带这一步的 token 用量（不开就拿不到）
+    const stream = await client.chat.completions.create({ ...body, stream: true, stream_options: { include_usage: true } }, { signal });
+    let usage: CompatUsage | null = null;
+    let model = cfg.model;
+    try {
+      for await (const chunk of stream) {
+        if (chunk.usage) usage = chunk.usage;
+        if (chunk.model) model = chunk.model;
+        const choice = chunk.choices[0];
+        if (!choice) continue;
+        const delta = choice.delta as typeof choice.delta & { reasoning_content?: string };
+        if (delta.reasoning_content) {
+          reasoning += delta.reasoning_content;
+          emit({ type: "thinking", delta: delta.reasoning_content });
         }
-        calls[i].args += tc.function?.arguments ?? "";
+        if (delta.content) {
+          text += delta.content;
+          emit({ type: "text", delta: delta.content });
+        }
+        // 工具调用按 index 分片到达：第一片带 id 和工具名，后面的片只补 arguments
+        for (const tc of delta.tool_calls ?? []) {
+          const i = tc.index ?? calls.length;
+          if (!calls[i]) {
+            calls[i] = { id: tc.id ?? `call_${Date.now()}_${i}`, name: tc.function?.name ?? "", args: "" };
+            if (calls[i].name) emit({ type: "tool_start", id: calls[i].id, name: calls[i].name });
+          } else if (!calls[i].name && tc.function?.name) {
+            calls[i].name = tc.function.name;
+            emit({ type: "tool_start", id: calls[i].id, name: calls[i].name });
+          }
+          calls[i].args += tc.function?.arguments ?? "";
+        }
+        if (choice.finish_reason) finish = choice.finish_reason;
       }
-      if (choice.finish_reason) finish = choice.finish_reason;
+    } finally {
+      // 中途停止或出错时最后那片没收到，这一步的用量就拿不到了，只能标记「不完整」
+      if (usage) meter.add(model, tokensOf(usage));
+      else meter.incomplete = true;
     }
   }
   return { text, reasoning, calls: calls.filter(Boolean), finish };
 }
 
-export async function runCompat(history: Msg[], emit: Emit, signal: AbortSignal) {
+export async function runCompat(history: Msg[], emit: Emit, signal: AbortSignal, meter: Meter) {
   const cfg = COMPAT!;
   const client = new OpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL });
   const messages: Msg[] = [...history];
 
   for (let turn = 0; turn < MAX_TURNS; turn++) {
-    const { text, reasoning, calls, finish } = await step(client, messages, emit, signal);
+    const { text, reasoning, calls, finish } = await step(client, messages, emit, signal, meter);
 
     const assistant: AssistantMsg = { role: "assistant", content: text || null };
     if (calls.length) {

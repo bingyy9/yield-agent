@@ -85,5 +85,18 @@ export type AgentEvent =
   | { type: "tool_result"; id: string; name: string; ok: boolean; summary: string; view?: ToolView; ms: number }
   | { type: "fallback"; from: string; to: string }
   | { type: "history"; messages: unknown[] }
+  /** 本次调查的 token 用量和估算花费（pricing.ts 计算）。离线回放 calls 为 0、cny 为 0；没有单价时 cny 为 null */
+  | {
+      type: "usage";
+      model: string;
+      calls: number;
+      input: number;
+      cacheHit: number;
+      cacheWrite: number;
+      output: number;
+      total: number;
+      cny: number | null;
+      incomplete: boolean;
+    }
   | { type: "error"; message: string }
   | { type: "done" };

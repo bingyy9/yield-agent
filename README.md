@@ -57,6 +57,18 @@ npm run dev        # http://localhost:3000
 
   配了两种 Key 时，「在线」用 Claude（`ANTHROPIC_API_KEY` 优先）。改完 `.env.local` 重启服务即可，不用重新构建。
 
+### 每次调查花了多少钱
+
+每轮调查结束时，日志最后一行显示「本次用了 X 个 token，约 ¥Y」，点开看明细（模型、调了几次、输入 / 缓存命中 / 缓存写入 / 输出）。在线模式同时往服务器日志写一行 `[usage] {...}`，`npm run cost` 按天汇总。金额按 `src/lib/agent/pricing.ts` 里的参考单价估算，以平台账单为准；对不上时在 `.env.local` 里覆盖（元 / 百万 token）：
+
+```
+PRICE_INPUT=2              # 输入单价，和 PRICE_OUTPUT 都配了才生效
+PRICE_OUTPUT=3             # 输出单价
+PRICE_CACHE_HIT=0.2        # 可选，命中缓存的输入单价，不配按输入全价算
+PRICE_CACHE_WRITE=2        # 可选，缓存写入单价（Claude）
+USD_CNY=7.1                # 可选，美元汇率，只影响 Claude
+```
+
 ### 导出对话日志
 
 服务端不保存对话。调查开始后，页头会出现「导出日志」按钮，点一下就把整场对话下载成 `fagent-log-*.json`：每轮的问题、每个工具的入参 / 结果 / 耗时、报错，以及在线模式下模型看到的完整对话记录。排查问题时把这个文件发出去就行，字段说明见学习指南 4.10 节。
@@ -80,6 +92,7 @@ npm run dev        # http://localhost:3000
 - `scripts/try-tool.ts`：在命令行直接调用某个工具，看它返回给模型的数据，例如 `npx tsx scripts/try-tool.ts get_lot_summary '{"lot_id":"N3B417"}'`
 - 知识库命令：`npm run kb:build` 改完文档后重建索引；`npm run kb:check` 检查索引是否最新并预下载向量模型；`npm run kb:eval` 对比关键词、向量、混合三种检索的命中率
 - 日志评分：在页面上点「导出日志」，然后 `npm run eval:log <日志文件> [更多日志…]`，从根因、影响范围、数字溯源、知识库引用、调查效率五项打分（满分 100），多份日志会出对比表，可以用来比较不同模型。只读日志，不调模型，不花钱（规则见学习指南 4.11 节）
+- 花费统计：`npm run cost [日志文件]` 读服务器日志里的 `[usage]` 行，按天汇总次数、token 和金额，列出最贵的 5 次；`npm run eval:log` 的成绩单也多了一行「花费」（见学习指南 4.13 节）
 - 发布前自检：`publish_8d_report` 发布前先核对批次（和 `find_exposed_lots` 一致）、知识库引用（章节存在且检索过）、数字（工具返回过），有问题就退回给模型改，最多退回 2 次，没改完的问题附在报告上请人工核对（`src/lib/agent/review.ts`，见学习指南 4.12 节）
 - `docs/学习指南.md`：零基础学习指南（RAG 的技术选型与理由见第 5 章）
 - `docs/部署指南.md`：部署到国内云服务器（Nginx + pm2，离线回放或国产模型在线模式）

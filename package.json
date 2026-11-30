@@ -11,7 +11,8 @@
     "kb:build": "tsx scripts/build-kb.ts",
     "kb:check": "tsx scripts/build-kb.ts --check",
     "kb:eval": "tsx scripts/eval-kb.ts",
-    "eval:log": "tsx scripts/eval-log.ts"
+    "eval:log": "tsx scripts/eval-log.ts",
+    "cost": "tsx scripts/cost-report.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

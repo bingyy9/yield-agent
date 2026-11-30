@@ -5,7 +5,7 @@ import { TOOL_LABELS } from "@/lib/agent/labels";
 import type { AgentEvent, ToolView } from "@/lib/agent/types";
 import { pct } from "./format";
 import { RAMP_GRADIENT, MiniWafer, WaferMap, countBins, densityMax } from "./wafer";
-import { ReportCard, ToolViewBody } from "./views";
+import { ReportCard, ToolViewBody, download } from "./views";
 
 export interface LotCard {
   id: string;
@@ -85,6 +85,41 @@ function reduce(s: LogState, a: Action): LogState {
   }
 }
 
+// ---------- 对话日志（导出给开发者排查问题用） ----------
+
+// 每一轮对话：发了什么、服务端按顺序推回来哪些事件。t 是事件距本轮开始的毫秒数
+type TraceEvent = (Exclude<AgentEvent, { type: "text" | "thinking" | "history" }> | { type: "text" | "thinking"; text: string } | { type: "history"; messages: number }) & { t: number };
+
+interface TraceTurn {
+  turn: number;
+  startedAt: string;
+  prompt: string;
+  live: boolean;
+  events: TraceEvent[];
+  outcome: "running" | "done" | "aborted" | "error";
+  endedAt?: string;
+}
+
+function record(turn: TraceTurn, e: AgentEvent) {
+  const t = Date.now() - Date.parse(turn.startedAt);
+  const last = turn.events.at(-1);
+  // 文字是一小段一小段流过来的，连续的同类片段拼成一整段，日志才看得懂
+  if (e.type === "text" || e.type === "thinking") {
+    if (last?.type === e.type) last.text += e.delta;
+    else turn.events.push({ type: e.type, text: e.delta, t });
+  } else if (e.type === "history") {
+    // 完整的模型对话记录在导出时统一附在最后，这里只记一笔条数，免得重复
+    turn.events.push({ type: "history", messages: e.messages.length, t });
+  } else {
+    turn.events.push({ ...e, t });
+  }
+}
+
+function stamp(d = new Date()) {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
 // ---------- 调查步骤（工具 → 方法论步骤） ----------
 
 const STEPS: { label: string; tools: string[] }[] = [
@@ -121,6 +156,7 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
   const [focusOverride, setFocusOverride] = useState<BinId | null | undefined>(undefined);
   const historyRef = useRef<unknown[]>([]);
   const turnRef = useRef(0);
+  const traceRef = useRef<TraceTurn[]>([]);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -129,6 +165,8 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
   const scanning = running && log.items.some((x) => x.kind === "tool" && x.status === "running");
 
   const onEvent = useCallback((e: AgentEvent) => {
+    const turn = traceRef.current.at(-1);
+    if (turn) record(turn, e);
     if (e.type === "mode") return setMode({ mode: e.mode, model: e.model });
     if (e.type === "history") {
       historyRef.current = e.messages;
@@ -159,6 +197,8 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
       setRunning(true);
       stickRef.current = true;
       dispatch({ type: "user", text });
+      const trace: TraceTurn = { turn: turnRef.current, startedAt: new Date().toISOString(), prompt: text, live, events: [], outcome: "running" };
+      traceRef.current.push(trace);
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       try {
@@ -184,10 +224,17 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
           }
         }
         turnRef.current += 1;
+        trace.outcome = trace.events.some((x) => x.type === "error") ? "error" : "done";
       } catch (err) {
+        trace.outcome = ctrl.signal.aborted ? "aborted" : "error";
         if (ctrl.signal.aborted) dispatch({ type: "aborted" });
-        else dispatch({ type: "error", message: `连接中断：${err instanceof Error ? err.message : String(err)}` });
+        else {
+          const message = `连接中断：${err instanceof Error ? err.message : String(err)}`;
+          trace.events.push({ type: "error", message, t: Date.now() - Date.parse(trace.startedAt) });
+          dispatch({ type: "error", message });
+        }
       } finally {
+        trace.endedAt = new Date().toISOString();
         abortRef.current = null;
         setRunning(false);
       }
@@ -200,12 +247,30 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
     dispatch({ type: "reset" });
     historyRef.current = [];
     turnRef.current = 0;
+    traceRef.current = [];
     setMaps({});
     setSummaries({});
     setWafer(null);
     setFocusOverride(undefined);
     setMode(null);
     inputRef.current?.focus();
+  };
+
+  // 把整场对话打包成一个 JSON 文件下载：每轮的问题、服务端推回的全部事件（工具入参、结果、耗时、报错），
+  // 以及在线模式下模型实际看到的完整对话记录。排查问题时把这个文件发给开发者即可
+  const exportLog = () => {
+    const now = new Date();
+    const data = {
+      app: "FAgent",
+      exportedAt: now.toISOString(),
+      page: location.href,
+      userAgent: navigator.userAgent,
+      mode,
+      liveModel,
+      turns: traceRef.current,
+      modelHistory: historyRef.current,
+    };
+    download(`fagent-log-${stamp(now)}.json`, JSON.stringify(data, null, 2), "application/json");
   };
 
   useEffect(() => {
@@ -245,7 +310,7 @@ export function Workbench({ lots }: { lots: LotCard[] }) {
 
   return (
     <div className="flex min-h-dvh flex-col xl:h-dvh">
-      <Header live={live} setLive={setLive} liveModel={mode?.mode === "live" ? mode.model : liveModel} started={log.items.length > 0} onReset={reset} />
+      <Header live={live} setLive={setLive} liveModel={mode?.mode === "live" ? mode.model : liveModel} started={log.items.length > 0} onReset={reset} onExport={exportLog} />
       <div className="relative h-0.5 overflow-hidden bg-transparent" aria-hidden>
         {running && <div className="agent-bar absolute inset-y-0 w-1/3 bg-amber" />}
       </div>
@@ -302,12 +367,14 @@ function Header({
   liveModel,
   started,
   onReset,
+  onExport,
 }: {
   live: boolean;
   setLive: (v: boolean) => void;
   liveModel: string | null;
   started: boolean;
   onReset: () => void;
+  onExport: () => void;
 }) {
   return (
     <header className="flex flex-wrap items-center gap-x-5 gap-y-2 px-4 pt-3 pb-2.5 sm:px-5">
@@ -340,9 +407,19 @@ function Header({
       <div className="ml-auto flex items-center gap-2">
         <ModeSwitch live={live} setLive={setLive} liveModel={liveModel} locked={started} />
         {started && (
-          <button type="button" onClick={onReset} className="rounded-md px-2.5 py-1 text-xs text-ink-2 hover:bg-panel hover:text-ink">
-            新调查
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={onExport}
+              title="把这场对话的完整记录（问题、每一步工具调用和结果、报错）下载成 JSON 文件"
+              className="rounded-md px-2.5 py-1 text-xs text-ink-2 hover:bg-panel hover:text-ink"
+            >
+              导出日志
+            </button>
+            <button type="button" onClick={onReset} className="rounded-md px-2.5 py-1 text-xs text-ink-2 hover:bg-panel hover:text-ink">
+              新调查
+            </button>
+          </>
         )}
       </div>
     </header>

@@ -1,6 +1,7 @@
 // 在线模式：Claude 手写工具循环（流式 + 自适应思考 + 服务端降级）。
 import Anthropic from "@anthropic-ai/sdk";
 import { SYSTEM_PROMPT } from "./prompt";
+import { ledgerFromMessages } from "./review";
 import { runTool, toolDefinitions } from "./tools";
 import type { AgentEvent } from "./types";
 
@@ -74,7 +75,8 @@ export async function runLive(history: Msg[], emit: Emit, signal: AbortSignal) {
     for (const tu of toolUses) {
       emit({ type: "tool_call", id: tu.id, name: tu.name, input: tu.input });
       const t0 = Date.now();
-      const r = await runTool(tu.name, tu.input);
+      // 账本 = 已有对话 + 这一批里已经跑完的结果，发布前自检拿它对账
+      const r = await runTool(tu.name, tu.input, { ledger: () => ledgerFromMessages([...messages, { role: "user", content: results }]) });
       const ms = Date.now() - t0;
       if (r.ok) {
         emit({ type: "tool_result", id: tu.id, name: tu.name, ok: true, summary: r.output.summary, view: r.output.view, ms });

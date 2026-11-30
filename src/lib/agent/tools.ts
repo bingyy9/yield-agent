@@ -15,7 +15,13 @@ import { MetrologyParam, PARAM_META, queryMetrology } from "../fab/metrology";
 import { Lot, Wafer, allLots, getLot, testedLots } from "../fab/wafers";
 import { getDocument, listDocuments, searchKnowledge } from "../rag/search";
 import type { KbDocType } from "../rag/types";
+import { type Ledger, MAX_REVIEW_ROUNDS, rejectionsSoFar, reviewReport } from "./review";
 import type { Report8D, ToolView } from "./types";
+
+/** 工具运行时能拿到的上下文：本次对话的账本（调用过哪些工具、拿到了什么），发布前自检要用 */
+export interface ToolContext {
+  ledger: () => Ledger;
+}
 
 export interface ToolOutput {
   forModel: unknown;
@@ -471,7 +477,25 @@ const report = {
     d5_corrective: string[];
     d7_preventive: string[];
     confidence: number;
-  }): ToolOutput {
+  }, ctx?: ToolContext): ToolOutput {
+    // 发布前自检：拿报告和本次工具实际返回过的东西对账，有问题就退回给模型改（见 review.ts）。
+    // 没有上下文（比如单独测试这个工具）时跳过自检。
+    const ledger = ctx?.ledger();
+    const issues = ledger ? reviewReport(i, ledger) : [];
+    const rejections = ledger ? rejectionsSoFar(ledger) : 0;
+    if (issues.length && rejections < MAX_REVIEW_ROUNDS) {
+      const attempt = rejections + 1;
+      return {
+        forModel: {
+          published: false,
+          issues: issues.map((x) => x.text),
+          instruction:
+            "发布前自动检查发现以上问题，报告没有发布。请逐条改正：抄错的改成工具返回的原值；自己推算的数写明怎么算的，或注明是推断；拿不准的删掉；批次对不上的先确认 find_exposed_lots 的查询条件。全部改完后重新调用 publish_8d_report。",
+        },
+        view: { kind: "review", issues, attempt, max: MAX_REVIEW_ROUNDS },
+        summary: `发布前自检发现 ${issues.length} 处问题，已退回修改（第 ${attempt}/${MAX_REVIEW_ROUNDS} 次）`,
+      };
+    }
     const r: Report8D = {
       id: `8D-${TODAY.replaceAll("-", "")}-${String(Math.abs(i.title.length * 37) % 90 + 10)}`,
       title: i.title,
@@ -485,17 +509,24 @@ const report = {
       d5Corrective: i.d5_corrective,
       d7Preventive: i.d7_preventive,
       confidence: i.confidence,
+      review: ledger ? { rounds: rejections, issues } : undefined,
     };
+    // 退回次数用完还有问题：照常发布，把没改完的问题附在报告上给人看
+    const note = issues.length ? `，仍有 ${issues.length} 处自检问题未改完` : rejections ? `，自检退回 ${rejections} 次后通过` : "";
     return {
-      forModel: { published: true, reportId: r.id },
+      forModel: {
+        published: true,
+        reportId: r.id,
+        ...(ledger ? { selfCheck: issues.length ? { passed: false, unresolved: issues.map((x) => x.text) } : { passed: true, rounds: rejections } } : {}),
+      },
       view: { kind: "report", report: r },
-      summary: `已生成 ${r.id}`,
+      summary: `已生成 ${r.id}${note}`,
     };
   },
 };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const TOOLS: { name: string; description: string; schema: z.ZodObject<any>; run: (input: any) => ToolOutput | Promise<ToolOutput> }[] = [
+const TOOLS: { name: string; description: string; schema: z.ZodObject<any>; run: (input: any, ctx?: ToolContext) => ToolOutput | Promise<ToolOutput> }[] = [
   listLots,
   lotSummary,
   waferMaps,
@@ -528,7 +559,8 @@ export type ToolRun =
   | { ok: true; output: ToolOutput }
   | { ok: false; code: "INVALID_INPUT" | "UNKNOWN_TOOL" | "TOOL_ERROR"; message: string };
 
-export async function runTool(name: string, input: unknown): Promise<ToolRun> {
+/** ctx 可选：传了账本，publish_8d_report 才会做发布前自检 */
+export async function runTool(name: string, input: unknown, ctx?: ToolContext): Promise<ToolRun> {
   const tool = TOOLS.find((t) => t.name === name);
   if (!tool) return { ok: false, code: "UNKNOWN_TOOL", message: `未知工具 ${name}` };
   const parsed = tool.schema.safeParse(input);
@@ -540,7 +572,7 @@ export async function runTool(name: string, input: unknown): Promise<ToolRun> {
     };
   }
   try {
-    return { ok: true, output: await tool.run(parsed.data) };
+    return { ok: true, output: await tool.run(parsed.data, ctx) };
   } catch (err) {
     if (err instanceof ToolError) return { ok: false, code: "TOOL_ERROR", message: err.message };
     throw err;

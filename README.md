@@ -80,5 +80,6 @@ npm run dev        # http://localhost:3000
 - `scripts/try-tool.ts`：在命令行直接调用某个工具，看它返回给模型的数据，例如 `npx tsx scripts/try-tool.ts get_lot_summary '{"lot_id":"N3B417"}'`
 - 知识库命令：`npm run kb:build` 改完文档后重建索引；`npm run kb:check` 检查索引是否最新并预下载向量模型；`npm run kb:eval` 对比关键词、向量、混合三种检索的命中率
 - 日志评分：在页面上点「导出日志」，然后 `npm run eval:log <日志文件> [更多日志…]`，从根因、影响范围、数字溯源、知识库引用、调查效率五项打分（满分 100），多份日志会出对比表，可以用来比较不同模型。只读日志，不调模型，不花钱（规则见学习指南 4.11 节）
+- 发布前自检：`publish_8d_report` 发布前先核对批次（和 `find_exposed_lots` 一致）、知识库引用（章节存在且检索过）、数字（工具返回过），有问题就退回给模型改，最多退回 2 次，没改完的问题附在报告上请人工核对（`src/lib/agent/review.ts`，见学习指南 4.12 节）
 - `docs/学习指南.md`：零基础学习指南（RAG 的技术选型与理由见第 5 章）
 - `docs/部署指南.md`：部署到国内云服务器（Nginx + pm2，离线回放或国产模型在线模式）

@@ -26,6 +26,14 @@ export interface Report8D {
   d5Corrective: string[];
   d7Preventive: string[];
   confidence: number;
+  /** 发布前自检：退回修改了几次，最后还剩哪些没改的问题（放行时没改完的照样记下来给人看） */
+  review?: { rounds: number; issues: ReviewIssue[] };
+}
+
+/** 发布前自检发现的一条问题：批次对不上 / 引用不存在或没读过的章节 / 数字找不到来源 */
+export interface ReviewIssue {
+  kind: "lots" | "cite" | "number";
+  text: string;
 }
 
 export type ToolView =
@@ -65,6 +73,7 @@ export type ToolView =
       since: string;
       lots: { lotId: string; status: string; currentStep: string; date: string; slots: number[]; affectedYield: number | null }[];
     }
+  | { kind: "review"; issues: ReviewIssue[]; attempt: number; max: number }
   | { kind: "report"; report: Report8D };
 
 export type AgentEvent =

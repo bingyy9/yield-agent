@@ -2,6 +2,7 @@
 import { sci } from "../sci";
 import { BINS, BinId, STEP_BY_ID, TODAY } from "../fab/core";
 import { allLots, getLot } from "../fab/wafers";
+import type { Ledger } from "./review";
 import { runTool, type ToolOutput } from "./tools";
 import type { KbDocument, KbHit } from "../rag/types";
 import type { AgentEvent, ToolView } from "./types";
@@ -18,13 +19,18 @@ const sleep = (ms: number, signal: AbortSignal) =>
   });
 
 const pct = (x: number, d = 1) => `${(x * 100).toFixed(d)}%`;
-const pt = (x: number) => (x * 100).toFixed(1);
+/** 两个百分比相差几个百分点：用显示出来的一位小数相减，读者拿报告里的两个数一减就能对上 */
+const gap = (a: number, b: number) => ((Math.round(a * 1000) - Math.round(b * 1000)) / 10).toFixed(1);
 const md = (date: string) => `${Number(date.slice(5, 7))}月${Number(date.slice(8, 10))}日`;
 const slotList = (slots: number[]) => slots.map((s) => `#${s}`).join("、");
 
 class Session {
   private n = 0;
-  constructor(private emit: Emit, private signal: AbortSignal) {}
+  /** 本次回放调用过的工具和结果，发布前自检用（和在线模式从对话记录里还原的账本是同一个东西） */
+  private ledger: Ledger;
+  constructor(private emit: Emit, private signal: AbortSignal, prompt: string) {
+    this.ledger = { calls: [], texts: [prompt] };
+  }
 
   get aborted() {
     return this.signal.aborted;
@@ -52,7 +58,8 @@ class Session {
     await sleep(260, this.signal);
     this.emit({ type: "tool_call", id, name, input });
     const t0 = Date.now();
-    const r = await runTool(name, input);
+    const r = await runTool(name, input, { ledger: () => this.ledger });
+    this.ledger.calls.push({ name, input, ok: r.ok, output: r.ok ? r.output.forModel : { error: r.message } });
     await sleep(650 + Math.random() * 500, this.signal);
     if (!r.ok) {
       this.emit({ type: "tool_result", id, name, ok: false, summary: r.message, ms: Date.now() - t0 });
@@ -92,7 +99,7 @@ async function edgeRing(s: Session, lotId: string) {
   const me = lots.lots.find((l: Json) => l.id === lotId);
   await s.say(
     `近期有 ${low.length} 个批次比基线低 3 个百分点以上：${low.map((l: Json) => `${l.id}（${pct(l.yield)}）`).join("、")}。` +
-      `${lotId} 良率 ${pct(me.yield)}，比基线 ${pct(lots.baselineYield)} 低了 ${pt(lots.baselineYield - me.yield)} 个百分点。先看它是哪类失效。`,
+      `${lotId} 良率 ${pct(me.yield)}，比基线 ${pct(lots.baselineYield)} 低了 ${gap(lots.baselineYield, me.yield)} 个百分点。先看它是哪类失效。`,
   );
 
   const sum = (await s.tool("get_lot_summary", { lot_id: lotId })).data;
@@ -194,7 +201,7 @@ async function edgeRing(s: Session, lotId: string) {
     title: `${top.tool} 腔体 ${top.chamber} 换聚焦环后边缘 CD 收缩导致 Bin 7 数据保持失效`,
     severity: "高",
     lot_ids: affectedLots,
-    d2_problem: `${lotId} CP 良率 ${pct(me.yield)}，低于基线 ${pt(lots.baselineYield - me.yield)} 个百分点。Bin 7（数据保持）失效率 ${pct(b7.rate, 2)}，为基线的 ${b7.ratioToBaseline} 倍，呈边缘环分布（r > 0.8），只出现在经过 ${top.tool} 腔体 ${top.chamber} 的晶圆上。`,
+    d2_problem: `${lotId} CP 良率 ${pct(me.yield)}，比基线 ${pct(lots.baselineYield)} 低 ${gap(lots.baselineYield, me.yield)} 个百分点。Bin 7（数据保持）失效率 ${pct(b7.rate, 2)}，为基线的 ${b7.ratioToBaseline} 倍，呈边缘环分布（r > 0.8），只出现在经过 ${top.tool} 腔体 ${top.chamber} 的晶圆上。`,
     d3_containment: [
       `${top.tool} 腔体 ${top.chamber} 立即停机（Tool Down），待边缘 CD 复验合格后再放行`,
       ...wip.map((l: Json) => `扣留在制批 ${l.lotId} 片号 ${slotList(l.slots)}，CP 前加做边缘 die tREF 加严筛选`),
@@ -365,7 +372,7 @@ async function center(s: Session, lotId: string) {
 // ---------- 入口 ----------
 
 export async function runReplay(prompt: string, turn: number, emit: Emit, signal: AbortSignal) {
-  const s = new Session(emit, signal);
+  const s = new Session(emit, signal, prompt);
   const mentioned = prompt.toUpperCase().match(/N3B\d{3}/)?.[0];
   if (turn > 0 && !mentioned) {
     await s.say(

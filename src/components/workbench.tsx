@@ -993,7 +993,7 @@ function ToolCard({
               </span>
             ))}
           </div>
-          <p className={`mt-0.5 text-xs leading-relaxed ${item.status === "error" ? "text-critical" : "text-ink-2"}`}>
+          <p className={`mt-0.5 text-xs leading-relaxed ${item.status === "error" ? "text-critical" : item.view?.kind === "review" ? "font-medium text-warn" : "text-ink-2"}`}>
             {running ? (item.input ? "正在取数和计算" : "正在准备调用参数") : item.summary}
           </p>
         </div>

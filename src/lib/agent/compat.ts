@@ -2,6 +2,7 @@
 // 发出的事件和 live.ts 完全一样，界面不需要区分用的是哪家模型。
 import OpenAI from "openai";
 import { SYSTEM_PROMPT } from "./prompt";
+import { ledgerFromMessages } from "./review";
 import { runTool, toolDefinitions } from "./tools";
 import type { AgentEvent } from "./types";
 
@@ -143,7 +144,7 @@ export async function runCompat(history: Msg[], emit: Emit, signal: AbortSignal)
       }
       emit({ type: "tool_call", id: c.id, name: c.name, input });
       const t0 = Date.now();
-      const r = await runTool(c.name, input);
+      const r = await runTool(c.name, input, { ledger: () => ledgerFromMessages(messages) });
       const ms = Date.now() - t0;
       if (r.ok) {
         emit({ type: "tool_result", id: c.id, name: c.name, ok: true, summary: r.output.summary, view: r.output.view, ms });

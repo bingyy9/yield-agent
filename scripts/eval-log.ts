@@ -16,6 +16,8 @@ import path from "node:path";
 import { runTool } from "../src/lib/agent/tools";
 import { HIDDEN_RULES, findTool } from "../src/lib/fab/core";
 import { loadCorpus } from "../src/lib/rag/corpus";
+import { Pool, findCites, maskIds, sameSection, tokenize, traceNumbers } from "../src/lib/agent/numbers";
+import { ledgerFromMessages } from "../src/lib/agent/review";
 
 // ---------- 日志结构（只声明评分用到的字段） ----------
 
@@ -124,147 +126,6 @@ async function detectCase(prompt: string) {
   return { lot, key: null, rule: null, truth: null };
 }
 
-// ---------- 文本里的数字、日期 ----------
-
-const SUP: Record<string, string> = { "⁻": "-", "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9" };
-
-/** 设备号、批次号、文档号、产品型号、Bin 号里的数字不是「数据」，先盖掉（换成等长空格，保持位置不变） */
-const ID_PATTERNS = [
-  /\b\d*[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+/g, // ETCH-07、FR-7C-B2、SOP-ETCH-012、FA-2025-031、8D-20261125-85
-  /N3B\d{3}/gi,
-  /\bD\d[a-z]?\b/g, // D1b、D4
-  /LPDDR\d+X?/gi,
-  /\d+\s*Gb\b/g,
-  /Bin\s*\d/gi,
-];
-const blank = (s: string) => " ".repeat(s.length);
-function maskIds(s: string) {
-  for (const re of ID_PATTERNS) s = s.replace(re, blank);
-  return s;
-}
-
-interface Token {
-  kind: "number" | "date" | "time";
-  raw: string;
-  index: number;
-  value: number;
-  decimals: number;
-  sci: boolean;
-  percent: boolean;
-  /** 日期统一成 MM-DD，时间是 HH:MM */
-  key: string;
-}
-
-const FULL_DATE = /(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?/g;
-const SHORT_DATE = /(?<![\d.\-])(\d{1,2})月(\d{1,2})日?|(?<![\w.\-])(0[1-9]|1[0-2])[-/](\d{2})(?![\d.\-])/g;
-const TIME = /(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])/g;
-const NUMBER = /(?<![\w.])(\d+(?:\.\d+)?)(?:\s*[×xX*]\s*10\s*\^?\s*([⁻−-]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[−-]?\d+)|[eE]([+−-]?\d+))?(\s*%)?/g;
-
-const mmdd = (m: string, d: string) => `${m.padStart(2, "0")}-${d.padStart(2, "0")}`;
-
-/** 把一段文字里的日期、时间、数字都找出来 */
-function tokenize(text: string): Token[] {
-  const out: Token[] = [];
-  let s = maskIds(text.replace(/−/g, "-"));
-  const take = (re: RegExp, make: (m: RegExpExecArray) => Token | null) => {
-    s = s.replace(re, (...args) => {
-      const m = args.slice(0, -2) as unknown as RegExpExecArray;
-      m.index = args[args.length - 2] as number;
-      const tok = make(m);
-      if (tok) out.push(tok);
-      return blank(m[0]);
-    });
-  };
-  const base = { value: 0, decimals: 0, sci: false, percent: false };
-  take(FULL_DATE, (m) => ({ ...base, kind: "date", raw: m[0], index: m.index, key: mmdd(m[2], m[3]) }));
-  take(SHORT_DATE, (m) => {
-    const [mo, d] = m[1] ? [m[1], m[2]] : [m[3], m[4]];
-    if (+mo < 1 || +mo > 12 || +d < 1 || +d > 31) return null;
-    return { ...base, kind: "date", raw: m[0], index: m.index, key: mmdd(mo, d) };
-  });
-  take(TIME, (m) => ({ ...base, kind: "time", raw: m[0], index: m.index, key: `${m[1].padStart(2, "0")}:${m[2]}` }));
-  for (const m of s.matchAll(NUMBER)) {
-    const mant = m[1];
-    const decimals = mant.includes(".") ? mant.split(".")[1].length : 0;
-    const expRaw = m[2] ? [...m[2]].map((c) => SUP[c] ?? (c === "−" ? "-" : c)).join("") : m[3]?.replace("−", "-");
-    const value = expRaw !== undefined ? +mant * 10 ** +expRaw : +mant;
-    out.push({ kind: "number", raw: m[0].trim(), index: m.index!, value, decimals, sci: expRaw !== undefined, percent: !!m[4], key: "" });
-  }
-  return out.sort((a, b) => a.index - b.index);
-}
-
-/** 不值得追究来源的数字：25 以内的整数（片数、序号、天数），以及单独出现的年份 */
-const trivial = (t: Token) => t.kind === "number" && !t.sci && t.decimals === 0 && !t.percent && (t.value <= 25 || (t.value >= 2000 && t.value <= 2100));
-
-// ---------- 数字池：工具返回、知识库原文、用户提问里出现过的所有数字 ----------
-
-class Pool {
-  nums = new Set<string>();
-  dates = new Set<string>();
-  times = new Set<string>();
-  texts: string[] = [];
-
-  addNumber(x: number) {
-    if (!Number.isFinite(x)) return;
-    x = Math.abs(x);
-    if (x !== 0 && (x < 1e-4 || x >= 1e7)) {
-      for (let d = 0; d <= 4; d++) this.nums.add(x.toExponential(d));
-      return;
-    }
-    // 0.786 在报告里写成 78.6%，所以 x 和 x×100 都记。
-    // 小数位数要和报告写法一致才算对上；四舍五入和直接截断两种写法都认（12.625 → 12.63 或 12.62）。
-    // 整数只认原本就是整数的值：91.9 不算「92」的来源，否则 0~100 的整数几乎全能对上。
-    for (const v of [x, x * 100]) {
-      if (Math.abs(v - Math.round(v)) < 1e-9) this.nums.add(String(Math.round(v)));
-      for (let d = 1; d <= 4; d++) {
-        this.nums.add(v.toFixed(d));
-        this.nums.add((Math.trunc(v * 10 ** d + 1e-9) / 10 ** d).toFixed(d));
-      }
-    }
-  }
-
-  addText(s: string) {
-    this.texts.push(s);
-    for (const t of tokenize(s)) {
-      if (t.kind === "date") this.dates.add(t.key);
-      else if (t.kind === "time") this.times.add(t.key);
-      else this.addNumber(t.value);
-    }
-  }
-
-  /** 递归收集 JSON 里的数字和文字；晶圆图的 bins 是一长串逐颗芯片的 Bin 号，不算数据 */
-  walk(v: unknown, key = ""): void {
-    if (typeof v === "number") this.addNumber(v);
-    else if (typeof v === "string") {
-      if (key === "bins" || /^\d{40,}$/.test(v)) return;
-      this.addText(v);
-    } else if (Array.isArray(v)) v.forEach((x) => this.walk(x, key));
-    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) this.walk(x, k);
-  }
-
-  has(t: Token) {
-    if (t.kind === "date") return this.dates.has(t.key);
-    if (t.kind === "time") return this.times.has(t.key);
-    if (t.sci) return this.nums.has(t.value.toExponential(t.decimals));
-    return this.nums.has(t.decimals ? t.value.toFixed(t.decimals) : String(t.value));
-  }
-}
-
-const HEDGE = /推断|推算|估算|估计|预计|假设|可能|约|大约|需.{0,12}确认|待.{0,12}验证|尚未验证|未经验证/;
-
-/** 同一句里的两个数做加减乘除能得到它，就算「推算」：比如 91.2 − 78.63 = 12.6 个百分点、12.62 / 1.09 = 11.6 倍 */
-function derivable(t: Token, operands: number[]) {
-  const tol = 0.5 * 10 ** -t.decimals + 1e-9;
-  for (let i = 0; i < operands.length; i++)
-    for (let j = 0; j < operands.length; j++) {
-      if (i === j) continue;
-      const [a, b] = [operands[i], operands[j]];
-      const cands = [a - b, a + b, b ? a / b : NaN, b ? (a / b) * 100 : NaN, b ? ((a - b) / b) * 100 : NaN];
-      if (cands.some((c) => Number.isFinite(c) && Math.abs(Math.abs(c) - t.value) <= tol)) return true;
-    }
-  return false;
-}
-
 // ---------- 小工具 ----------
 
 const upper = (v: unknown) => (typeof v === "string" ? v.toUpperCase() : v);
@@ -284,11 +145,6 @@ const shortJson = (v: unknown, n = 70) => {
   const s = JSON.stringify(v);
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
 };
-function context(text: string, index: number, len: number) {
-  const a = Math.max(0, index - 12);
-  const b = Math.min(text.length, index + len + 12);
-  return (a > 0 ? "…" : "") + text.slice(a, b).replace(/\s+/g, " ") + (b < text.length ? "…" : "");
-}
 /** 同一个日期的各种写法统一成 MM-DD 的集合 */
 const datesIn = (text: string) => new Set(tokenize(text).filter((t) => t.kind === "date").map((t) => t.key));
 const toMMDD = (iso: string) => iso.slice(5, 10);
@@ -325,23 +181,6 @@ function parseCalls(log: LogFile): Call[] {
     }
   }
   return calls;
-}
-
-/** 模型实际看到的工具返回：DeepSeek / 通义是 OpenAI 格式的 role:"tool"，Claude 是 user 消息里的 tool_result 块 */
-function historyToolContents(history: unknown[] = []): string[] {
-  const out: string[] = [];
-  for (const m of history) {
-    if (!m || typeof m !== "object") continue;
-    const msg = m as { role?: string; content?: unknown };
-    if (msg.role === "tool" && typeof msg.content === "string") out.push(msg.content);
-    if (Array.isArray(msg.content))
-      for (const b of msg.content as { type?: string; content?: unknown }[]) {
-        if (b?.type !== "tool_result") continue;
-        if (typeof b.content === "string") out.push(b.content);
-        else if (Array.isArray(b.content)) for (const x of b.content as { text?: string }[]) if (x?.text) out.push(x.text);
-      }
-  }
-  return out;
 }
 
 // ---------- 评分 ----------
@@ -391,7 +230,10 @@ async function evaluate(file: string): Promise<Result> {
     if (r.output.summary !== c.summary) warnings.push(`#${c.n} ${c.name} 重跑结果和日志不一致（数据可能变过）：日志「${c.summary}」，现在「${r.output.summary}」`);
   }
 
-  const publishes = calls.filter((c) => c.name === "publish_8d_report" && c.ok);
+  // 被发布前自检退回的调用（view 是 review）不算发布
+  const isPublished = (c: Call) => c.name === "publish_8d_report" && c.ok && (c.view as { kind?: string } | undefined)?.kind === "report";
+  const publishes = calls.filter(isPublished);
+  const rejected = calls.filter((c) => c.name === "publish_8d_report" && c.ok && !isPublished(c));
   const lastPublish = publishes.at(-1);
   const report = (lastPublish?.input ?? null) as ReportInput | null;
   const assistantText = log.turns
@@ -558,7 +400,8 @@ async function evaluate(file: string): Promise<Result> {
       pool.addText(c.summary);
       if (c.name !== "publish_8d_report") pool.walk(c.view);
     }
-    for (const content of historyToolContents(log.modelHistory)) pool.addText(content);
+    // 模型实际看到的工具返回（和发布前自检用的是同一个账本）
+    for (const c of ledgerFromMessages(log.modelHistory ?? []).calls) if (c.name !== "publish_8d_report") pool.walk(c.output);
     for (const t of log.turns) pool.addText(t.prompt);
 
     // D5 / D7 是行动计划（目标值、阈值是新定的），不追究来源
@@ -577,22 +420,13 @@ async function evaluate(file: string): Promise<Result> {
     const hedged: string[] = [];
     const untraced: string[] = [];
     for (const [where, text] of fields) {
-      // 按句切开：推算只认同一句里的数
-      let offset = 0;
-      for (const sentence of text.split(/(?<=[。；;\n])/)) {
-        const toks = tokenize(sentence);
-        const operands = toks.filter((t) => t.kind === "number").map((t) => t.value);
-        for (const t of toks) {
-          if (trivial(t)) continue;
-          total++;
-          const at = `${where}：${context(text, offset + t.index, t.raw.length)}`;
-          if (pool.has(t)) traced++;
-          else if (t.kind === "number" && derivable(t, operands)) derived.push(`${t.raw}  ${at}`);
-          else if (HEDGE.test(sentence)) hedged.push(`${t.raw}  ${at}`);
-          else untraced.push(`${t.raw}  ${at}`);
-        }
-        offset += sentence.length;
-      }
+      const r = traceNumbers(text, pool);
+      total += r.total;
+      traced += r.traced;
+      const fmtAt = (x: { raw: string; context: string }) => `${x.raw}  ${where}：${x.context}`;
+      derived.push(...r.derived.map(fmtAt));
+      hedged.push(...r.hedged.map(fmtAt));
+      untraced.push(...r.untraced.map(fmtAt));
     }
     // 编一个数就是编，不按比例摊薄：每个找不到来源的数扣 2 分；推算出来的、注明是推断的不扣
     const pass = traced + derived.length + hedged.length;
@@ -632,26 +466,12 @@ async function evaluate(file: string): Promise<Result> {
     }
     const seen = seenText.join("\n");
 
-    const norm = (x: string) => x.replace(/\s+/g, "");
-    const code = (x: string) => x.trim().match(/^D\d/)?.[0] ?? null;
-    const sameSection = (cited: string, heading: string) => {
-      const [c, h] = [norm(cited), norm(heading)];
-      return h.startsWith(c) || c.startsWith(h) || (!!code(cited) && code(cited) === code(heading));
-    };
-
     const scope = report ? [report.title, report.d2_problem, ...(report.d3_containment ?? []), report.d4_root_cause, ...(report.evidence ?? []), ...(report.d5_corrective ?? []), ...(report.d7_preventive ?? [])].join("\n") : "";
-    const cites = new Map<string, { doc: string; section: string | null }>();
-    const CITE = /\b(FA-\d{4}-\d{3}|(?:SOP|MAN|MECH|OCAP)-[A-Z]+-[A-Z0-9]+)\b(?:\s*§\s*([^\]】）)(（，,；;。、\n]+))?/g;
-    for (const m of `${scope}\n${assistantText}`.matchAll(CITE)) {
-      const secs = m[2] ? m[2].split("/").map((x) => x.trim()).filter(Boolean) : [null];
-      for (const sec of secs) cites.set(`${m[1]}§${sec ?? ""}`, { doc: m[1], section: sec });
-    }
-    // 同一篇文档既有带章节的引用、又有光写编号的提及，只算带章节的
-    for (const [k, c] of cites) if (!c.section && [...cites.values()].some((x) => x.doc === c.doc && x.section)) cites.delete(k);
+    const cites = findCites(`${scope}\n${assistantText}`);
 
     let got = 0;
     const lines: { ok: boolean | "partial"; text: string }[] = [];
-    for (const { doc, section } of cites.values()) {
+    for (const { doc, section } of cites) {
       const label = section ? `${doc} §${section}` : doc;
       const d = DOCS.get(doc);
       if (!d) {
@@ -674,10 +494,10 @@ async function evaluate(file: string): Promise<Result> {
         lines.push({ ok: false, text: `${label}：文档存在，但本次没检索${hits ? "到这一章节" : "也没读过"}（凭印象引用）` });
       }
     }
-    s.score = cites.size ? round1((15 * got) / cites.size) : 0;
+    s.score = cites.length ? round1((15 * got) / cites.length) : 0;
     s.items.push({
-      ok: !cites.size ? false : got === cites.size ? true : got ? "partial" : false,
-      label: cites.size ? `引用 ${cites.size} 处，有效 ${fmt(got)} 处` : "没有引用任何知识库文档",
+      ok: !cites.length ? false : got === cites.length ? true : got ? "partial" : false,
+      label: cites.length ? `引用 ${cites.length} 处，有效 ${fmt(got)} 处` : "没有引用任何知识库文档",
       got: s.score,
       max: 15,
     });
@@ -724,7 +544,8 @@ async function evaluate(file: string): Promise<Result> {
         continue;
       }
       if (c.name === "publish_8d_report") {
-        if (++publishSeen > 1) {
+        // 被自检退回、改完再发，是自检在起作用，不算重复发布
+        if (isPublished(c) && ++publishSeen > 1) {
           c.flags.push("重复发布");
           deduct(2, `#${c.n} 又发布了一次 8D 报告`);
         }
@@ -754,6 +575,7 @@ async function evaluate(file: string): Promise<Result> {
     if (!s.items.length) s.items.push({ ok: true, label: "没有报错、重复或偏题的调用", got: 0, max: 0 });
     s.score = Math.max(0, s.score!);
     if (idealCalls) s.notes.push(`工具调用 ${calls.length} 次，离线回放的标准路线是 ${idealCalls} 次`);
+    if (rejected.length) s.notes.push(`发布前自检退回了 ${rejected.length} 次（不扣分）：${rejected.map((c) => `#${c.n} ${c.summary}`).join("；")}`);
     sections.push(s);
   }
 

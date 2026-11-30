@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { BINS } from "@/lib/fab/core";
 import { highlightMask } from "@/lib/rag/tokenize";
 import type { KbDocType, KbDocument, KbHit } from "@/lib/rag/types";
-import type { Report8D, ToolView } from "@/lib/agent/types";
+import type { Report8D, ReviewIssue, ToolView } from "@/lib/agent/types";
 import { BinPareto, CommonalityChart, DataTable, EventTimeline, Figure, MetrologyChart, RadialProfile, Swatch, WaferYieldStrip } from "./charts";
 import { mdShort, pct } from "./format";
 import { MiniWafer } from "./wafer";
@@ -40,6 +40,8 @@ export function ToolViewBody({ view, onSelectWafer, selected }: { view: ToolView
       return <DocumentView doc={view.doc} />;
     case "exposure":
       return <ExposureView view={view} />;
+    case "review":
+      return <ReviewView issues={view.issues} attempt={view.attempt} max={view.max} />;
     case "report":
       return <ReportCard report={view.report} />;
   }
@@ -432,6 +434,52 @@ function ExposureView({ view }: { view: Extract<ToolView, { kind: "exposure" }> 
   );
 }
 
+// ---------- 发布前自检 ----------
+
+const REVIEW_KINDS: { kind: ReviewIssue["kind"]; title: string }[] = [
+  { kind: "lots", title: "批次和影响范围" },
+  { kind: "cite", title: "知识库引用" },
+  { kind: "number", title: "数字来源" },
+];
+
+function IssueGroups({ issues }: { issues: ReviewIssue[] }) {
+  return (
+    <div className="space-y-3">
+      {REVIEW_KINDS.map(({ kind, title }) => {
+        const xs = issues.filter((x) => x.kind === kind);
+        if (!xs.length) return null;
+        return (
+          <section key={kind}>
+            <h5 className="text-xs font-semibold text-ink">
+              {title} <span className="font-normal text-muted num">{xs.length}</span>
+            </h5>
+            <ul className="mt-1 space-y-1">
+              {xs.map((x, i) => (
+                <li key={i} className="relative pl-3.5 text-xs leading-relaxed text-ink-2 before:absolute before:top-[0.55em] before:left-0 before:size-1.5 before:rounded-full before:bg-warn">
+                  {x.text}
+                </li>
+              ))}
+            </ul>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+/** 报告被发布前自检退回：列出问题，模型会照着改完再发 */
+function ReviewView({ issues, attempt, max }: { issues: ReviewIssue[]; attempt: number; max: number }) {
+  return (
+    <div className="rounded-lg border border-amber/60 bg-amber-soft/40 px-3.5 py-3">
+      <p className="text-[13px] font-semibold text-ink">报告没有发布，退回给模型修改</p>
+      <p className="mt-0.5 mb-3 text-xs leading-relaxed text-ink-2">
+        自动核对了报告里的批次、知识库引用和数字，下面这些和工具实际返回的数据对不上。这是第 <span className="num">{attempt}</span> 次退回，最多退回 <span className="num">{max}</span> 次。
+      </p>
+      <IssueGroups issues={issues} />
+    </div>
+  );
+}
+
 // ---------- 8D 报告 ----------
 
 const SEVERITY: Record<Report8D["severity"], { bg: string; fg: string; label: string }> = {
@@ -439,6 +487,11 @@ const SEVERITY: Record<Report8D["severity"], { bg: string; fg: string; label: st
   中: { bg: "#f6ecd9", fg: "#8a5208", label: "严重度 中" },
   低: { bg: "#e6ebee", fg: "#52606d", label: "严重度 低" },
 };
+
+function reviewText(v: NonNullable<Report8D["review"]>) {
+  if (v.issues.length) return `退回 ${v.rounds} 次后仍有 ${v.issues.length} 处未改完，请人工核对`;
+  return v.rounds ? `通过（退回修改 ${v.rounds} 次）` : "通过";
+}
 
 export function reportMarkdown(r: Report8D) {
   const list = (xs: string[]) => xs.map((x) => `- ${x}`).join("\n");
@@ -448,7 +501,7 @@ export function reportMarkdown(r: Report8D) {
 - 涉及批次：${r.lotIds.join("、")}
 - 创建日期：${r.createdAt}
 - 根因置信度：${Math.round(r.confidence * 100)}%
-- 起草：FAgent（待 FA 工程师复核）
+- 起草：FAgent（待 FA 工程师复核）${r.review ? `\n- 发布前自检：${reviewText(r.review)}` : ""}
 
 ## D2 问题描述
 ${r.d2Problem}
@@ -467,7 +520,7 @@ ${list(r.d5Corrective)}
 
 ## D7 预防再发
 ${list(r.d7Preventive)}
-`;
+${r.review?.issues.length ? `\n## 自检未通过的项（请人工核对）\n${list(r.review.issues.map((x) => x.text))}\n` : ""}`;
 }
 
 export function download(name: string, text: string, type = "text/markdown") {
@@ -515,6 +568,9 @@ export function ReportCard({ report: r }: { report: Report8D }) {
             {sev.label}
           </span>
           <span className="text-muted">草稿，待 FA 工程师复核</span>
+          {r.review && (
+            <span className={r.review.issues.length ? "font-medium text-warn" : "text-muted"}>发布前自检{reviewText(r.review)}</span>
+          )}
         </div>
         <h3 className="mt-2 text-lg leading-snug font-semibold text-balance text-ink">{r.title}</h3>
         <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-ink-2">
@@ -570,6 +626,12 @@ export function ReportCard({ report: r }: { report: Report8D }) {
         <Section code="D7" title="预防再发">
           <Bullets items={r.d7Preventive} />
         </Section>
+        {!!r.review?.issues.length && (
+          <section className="border-t border-line-soft py-3.5">
+            <h4 className="mb-2 text-[13px] font-semibold text-warn">自检没改完的问题，请人工核对</h4>
+            <IssueGroups issues={r.review.issues} />
+          </section>
+        )}
       </div>
     </article>
   );

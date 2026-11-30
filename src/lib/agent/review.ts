@@ -2,7 +2,7 @@
 // 查三件事：① 批次和 find_exposed_lots 对不上 ② 引用了知识库里不存在 / 没读过的章节 ③ 写了工具从没返回过的数字。
 // 发现问题不直接发布，而是把问题清单当作工具结果还给模型，让它改完再发（最多退回 MAX_REVIEW_ROUNDS 次）。
 import { getDocument } from "../rag/search";
-import { Pool, findCites, maskIds, passDateIn, sameSection, sentences, tokenize, traceNumbers } from "./numbers";
+import { Pool, findCites, lotSegments, maskIds, passDateIn, sameSection, slotListsIn, sentences, tokenize, traceNumbers } from "./numbers";
 import type { ReviewIssue } from "./types";
 
 /** 最多退回几次。到了上限还没改好就照常发布，没改完的问题附在报告上给人看，免得模型反复改个没完 */
@@ -217,32 +217,20 @@ function checkLots(r: ReportDraft, calls: LedgerCall[]): ReviewIssue[] {
     }
 
     // 逐批：从批次号到下一个批次号（或句末）这一段里写的片号、过站日期
-    const U = text.toUpperCase();
-    const marks = [...U.matchAll(/N3B\d{3}/g)].map((m) => ({ id: m[0], at: m.index! }));
-    marks.forEach(({ id, at }, k) => {
+    for (const { id, seg } of lotSegments(text)) {
       const l = byId.get(id);
-      if (!l) return;
-      let end = k + 1 < marks.length ? marks[k + 1].at : text.length;
-      const stop = text.slice(at, end).search(/[。；;\n【[]/); // 句末，或者「【来源：…】」这类来源标注
-      if (stop >= 0) end = at + stop;
-      const seg = text.slice(at + id.length, end);
-
-      for (const m of seg.matchAll(/(?:(?:片号|slot)\s*[:：为]?\s*#?|#)\s*\d+(?:\s*[,，、]\s*#?\s*\d+)+/gi)) {
-        const after = seg.slice(m.index! + m[0].length, m.index! + m[0].length + 3);
-        if (/^\s*[…~～\-至到]/.test(after) || /[…~～]/.test(m[0])) continue; // 写成范围的不核对
-        const got = [...m[0].replace(/^(?:片号|slot)/i, "").matchAll(/\d+/g)].map((x) => +x[0]);
+      if (!l) continue;
+      for (const { slots: got, total } of slotListsIn(seg)) {
         const want = new Set(l.slots);
         const miss = l.slots.filter((x) => !got.includes(x));
         const more = got.filter((x) => !want.has(x));
         if (miss.length || more.length)
           add(`${where} ${id} 的片号和 ${src} 不一致：${[miss.length ? `漏 ${slotText(miss)}` : "", more.length ? `多 ${slotText(more)}` : ""].filter(Boolean).join("，")}（应为 ${slotText(l.slots)}，共 ${l.slots.length} 片）。`);
-        const total = seg.slice(m.index! + m[0].length).match(/^[^。；;\n]{0,4}?(?:共\s*)?(\d+)\s*片/);
-        if (total && +total[1] !== got.length) add(`${where} ${id} 列了 ${got.length} 个片号，却写「共 ${total[1]} 片」。`);
+        if (total !== null && total !== got.length) add(`${where} ${id} 列了 ${got.length} 个片号，却写「共 ${total} 片」。`);
       }
-
       const t = passDateIn(seg);
       if (t && t.key !== mmdd(l.date)) add(`${where} ${id} 的日期写成「${t.raw}」，${src} 里它的过站日期是 ${l.date}。`);
-    });
+    }
   }
   return out;
 }

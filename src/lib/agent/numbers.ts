@@ -191,6 +191,37 @@ export function passDateIn(seg: string): Token | null {
   return null;
 }
 
+/**
+ * 把一句话按批次切段：从批次号到下一个批次号（或句末、「【来源：…】」）这一段，
+ * 里面写的片号、过站日期都归这一批。发布前自检和评分脚本共用。
+ */
+export function lotSegments(text: string): { id: string; seg: string }[] {
+  const marks = [...text.toUpperCase().matchAll(/N3B\d{3}/g)].map((m) => ({ id: m[0], at: m.index! }));
+  return marks.map(({ id, at }, k) => {
+    let end = k + 1 < marks.length ? marks[k + 1].at : text.length;
+    const stop = text.slice(at, end).search(/[。；;\n【[]/);
+    if (stop >= 0) end = at + stop;
+    return { id, seg: text.slice(at + id.length, end) };
+  });
+}
+
+/**
+ * 一段里逐个列出的片号：「片号 1、4、7」「slot 3、6」「#3、#6」。写成范围（1~13）的不算。
+ * 片号最多两位数：「片号 1、4，2026-10-22 过站」里的 2026 不能被当成下一个片号。
+ * total 是紧跟在后面的「共 N 片」，没写就是 null。
+ */
+export function slotListsIn(seg: string): { slots: number[]; total: number | null }[] {
+  const out: { slots: number[]; total: number | null }[] = [];
+  for (const m of seg.matchAll(/(?:(?:片号|slot)\s*[:：为]?\s*#?|#)\s*\d{1,2}(?!\d)(?:\s*[,，、]\s*#?\s*\d{1,2}(?!\d))+/gi)) {
+    const end = m.index! + m[0].length;
+    if (/^\s*[…~～\-至到]/.test(seg.slice(end, end + 3)) || /[…~～]/.test(m[0])) continue;
+    const slots = [...m[0].replace(/^(?:片号|slot)/i, "").matchAll(/\d+/g)].map((x) => +x[0]);
+    const total = seg.slice(end).match(/^[^。；;\n]{0,4}?(?:共\s*)?(\d+)\s*片/);
+    out.push({ slots, total: total ? +total[1] : null });
+  }
+  return out;
+}
+
 // ---------- 知识库引用 ----------
 
 /**

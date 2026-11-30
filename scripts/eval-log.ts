@@ -16,7 +16,7 @@ import path from "node:path";
 import { runTool } from "../src/lib/agent/tools";
 import { HIDDEN_RULES, findTool } from "../src/lib/fab/core";
 import { loadCorpus } from "../src/lib/rag/corpus";
-import { Pool, findCites, maskIds, passDateIn, sameSection, tokenize, traceNumbers } from "../src/lib/agent/numbers";
+import { Pool, findCites, lotSegments, maskIds, passDateIn, sameSection, slotListsIn, tokenize, traceNumbers } from "../src/lib/agent/numbers";
 import { ledgerFromMessages } from "../src/lib/agent/review";
 
 // ---------- 日志结构（只声明评分用到的字段） ----------
@@ -365,23 +365,21 @@ async function evaluate(file: string): Promise<Result> {
         const allowed = /在制/.test(q) ? [wip.length] : q ? [tested.length] : okPairs.map((p) => p[0]);
         checks.push({ ok: allowed.includes(+m[1]), what: `「${m[0].trim()}」` });
       }
-      for (const l of truth.lots) {
-        const i = d3.toUpperCase().indexOf(l.lotId);
-        if (i < 0) continue;
-        const near = passDateIn(d3.slice(i, i + 40)); // 和发布前自检同一条规则：CP / 投片日期不算
-        if (near) checks.push({ ok: near.key === toMMDD(l.date), what: `${l.lotId} 日期 ${near.raw}（应为 ${l.date}）` });
-      }
-      // 逐批列出的片号（#1、#4…）要和这批真正经过问题腔体的片号一模一样
+      // 逐批：片号、过站日期，切段和解析都和发布前自检用同一套（lotSegments / slotListsIn / passDateIn）
       for (const line of report?.d3_containment ?? []) {
-        const lots = truth.lots.filter((l) => line.toUpperCase().includes(l.lotId));
-        const slots = [...line.matchAll(/#\s*(\d+)/g)].map((m) => +m[1]);
-        if (lots.length !== 1 || !slots.length) continue; // 一句里提到多批时分不清片号归谁，不核对
-        const l = lots[0];
-        const want = new Set(l.slots);
-        const miss = l.slots.filter((x) => !slots.includes(x));
-        const extra = slots.filter((x) => !want.has(x));
-        const diff = [miss.length ? `漏 #${miss.join("、#")}` : "", extra.length ? `多 #${extra.join("、#")}` : ""].filter(Boolean).join("，");
-        checks.push({ ok: !diff, what: `${l.lotId} 片号${diff ? `（${diff}）` : ""}` });
+        for (const { id, seg } of lotSegments(line)) {
+          const l = truth.lots.find((x) => x.lotId === id);
+          if (!l) continue;
+          for (const { slots } of slotListsIn(seg)) {
+            const want = new Set(l.slots);
+            const miss = l.slots.filter((x) => !slots.includes(x));
+            const extra = slots.filter((x) => !want.has(x));
+            const diff = [miss.length ? `漏 #${miss.join("、#")}` : "", extra.length ? `多 #${extra.join("、#")}` : ""].filter(Boolean).join("，");
+            checks.push({ ok: !diff, what: `${id} 片号${diff ? `（${diff}）` : ""}` });
+          }
+          const near = passDateIn(seg);
+          if (near) checks.push({ ok: near.key === toMMDD(l.date), what: `${id} 日期 ${near.raw}（应为 ${l.date}）` });
+        }
       }
       const bad = checks.filter((c) => !c.ok);
       const cg = !report ? 0 : checks.length ? round1((2 * (checks.length - bad.length)) / checks.length) : 1;
@@ -538,7 +536,7 @@ async function evaluate(file: string): Promise<Result> {
       }
     };
     const exact = new Set<string>();
-    const targets = new Map<string, number>();
+    const targets = new Map<string, Call>();
     const deduct = (n: number, why: string) => {
       s.score! -= n;
       s.items.push({ ok: false, label: why, got: -n, max: 0 });
@@ -565,10 +563,13 @@ async function evaluate(file: string): Promise<Result> {
         deduct(2, `#${c.n} ${c.name} 和之前的调用参数完全一样`);
       } else if (tk !== null && targets.has(`${c.name}:${tk}`)) {
         c.flags.push("同目标重查");
-        deduct(1, `#${c.n} ${c.name} 又查了 ${tk}（#${targets.get(`${c.name}:${tk}`)} 查过，只换了日期等参数）`);
+        const prev = targets.get(`${c.name}:${tk}`)!;
+        const keys = [...new Set([...Object.keys(prev.input), ...Object.keys(c.input)])];
+        const changed = keys.filter((x) => stable(prev.input[x]) !== stable(c.input[x]));
+        deduct(1, `#${c.n} ${c.name} 又查了 ${tk}（#${prev.n} 查过，只改了 ${changed.join("、") || "参数"}）`);
       }
       exact.add(k);
-      if (tk !== null && !targets.has(`${c.name}:${tk}`)) targets.set(`${c.name}:${tk}`, c.n);
+      if (tk !== null && !targets.has(`${c.name}:${tk}`)) targets.set(`${c.name}:${tk}`, c);
 
       if (rootStep && (c.name === "query_equipment_log" || c.name === "query_inline_metrology") && c.input.tool_id) {
         const f = findTool(str(c.input.tool_id));

@@ -218,12 +218,19 @@ const commonalityTool = {
     const rows = res.rows.slice(0, 8);
     const top = rows[0];
     const criterion = `${BINS[b].short}失效率 > ${pct(threshold, 0)}`;
+    // 只分析一两批时，坏片在好几道工序走的是同一组腔体，统计上并列第一，分不出是谁
+    const tied = res.rows.filter((r) => r.wafers === top.wafers && r.badWafers === top.badWafers && r.chi2 === top.chi2);
+    const note =
+      tied.length > 1
+        ? `并列第一的有 ${tied.length} 个设备腔体（${tied.map((r) => `${r.tool} ${r.chamber}`).join("、")}）：参与分析的坏片在这几道工序走的是同一组腔体，统计上分不出是谁，排在第一的只是顺序靠前。${ids.length < testedLots().length ? "去掉 lot_ids（默认用全部已测批次）再做一次，样本够了才能区分。" : "需要结合设备日志和在线量测判断。"}`
+        : undefined;
     return {
       forModel: {
         criterion,
         lotsAnalyzed: ids,
         wafers: res.wafers,
         badWafers: res.badWafers,
+        ...(note ? { note } : {}),
         ranking: rows.map((r) => ({
           step: `${r.stepId} ${r.stepName}`,
           tool: r.tool,
@@ -237,7 +244,9 @@ const commonalityTool = {
         })),
       },
       view: { kind: "commonality", criterion, wafers: res.wafers, bad: res.badWafers, rows },
-      summary: `${res.badWafers}/${res.wafers} 片为坏片；最集中：${top.tool} 腔体 ${top.chamber}（${top.badWafers}/${top.wafers}，p = ${sci(top.pValue)}）`,
+      summary: note
+        ? `${res.badWafers}/${res.wafers} 片为坏片；${tied.length} 个腔体并列最集中（${top.badWafers}/${top.wafers}），样本不够，分不出是谁`
+        : `${res.badWafers}/${res.wafers} 片为坏片；最集中：${top.tool} 腔体 ${top.chamber}（${top.badWafers}/${top.wafers}，p = ${sci(top.pValue)}）`,
     };
   },
 };

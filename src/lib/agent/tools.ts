@@ -373,7 +373,7 @@ const knowledge = {
           ...(h.pattern ? { pattern: h.pattern, bins: h.bins } : {}),
           text: h.text,
         })),
-        hint: "引用知识库内容时注明出处，格式如 [FA-2025-031 §D4 根因分析]。片段不够时用 read_kb_document 读全文。",
+        hint: "引用知识库内容时照抄每段的 cite 注明出处，格式 [文档编号 §章节]。片段不够时用 read_kb_document 读全文。",
       },
       view: { kind: "knowledge", query, mode, hits },
       summary: hits.length ? `${hits.length} 段相关原文，最相关 ${hits[0].docId} §${hits[0].section}` : "知识库里没有找到相关内容",
@@ -383,7 +383,7 @@ const knowledge = {
 
 const readDocument = {
   name: "read_kb_document",
-  description: "按文档编号读取知识库里的整篇文档（如 FA-2025-031、SOP-ETCH-012），用于核对检索片段的上下文或查看完整的纠正措施与规范条款。",
+  description: "按文档编号读取知识库里的整篇文档，用于核对检索片段的上下文或查看完整的纠正措施与规范条款。编号要来自本次检索结果：命中片段的文档编号，或片段正文里提到的其他文档编号。",
   schema: z.object({
     doc_id: z.string().describe("文档编号，来自 search_fa_knowledge 的结果"),
   }),

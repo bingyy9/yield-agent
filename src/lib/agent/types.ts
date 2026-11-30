@@ -81,6 +81,8 @@ export type AgentEvent =
   | { type: "thinking"; delta: string }
   | { type: "text"; delta: string }
   | { type: "tool_start"; id: string; name: string }
+  /** 工具参数的流式片段（JSON 原文的一小段）。前端把它拼起来，就能把写到一半的报告先渲染出来 */
+  | { type: "tool_input"; id: string; delta: string }
   | { type: "tool_call"; id: string; name: string; input: unknown }
   | { type: "tool_result"; id: string; name: string; ok: boolean; summary: string; view?: ToolView; ms: number }
   | { type: "fallback"; from: string; to: string }

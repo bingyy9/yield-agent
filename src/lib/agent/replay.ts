@@ -55,7 +55,14 @@ class Session {
   async tool(name: string, input: Record<string, unknown>): Promise<{ data: Json; output: ToolOutput }> {
     const id = `replay_${++this.n}`;
     this.emit({ type: "tool_start", id, name });
-    await sleep(260, this.signal);
+    // 模仿真实模型：参数 JSON 一小段一小段地流出来（写 8D 报告时前端能看到报告边写边出）
+    const json = JSON.stringify(input);
+    const t = Date.now();
+    for (let at = 0; at < json.length; at += 8) {
+      this.emit({ type: "tool_input", id, delta: json.slice(at, at + 8) });
+      await sleep(18, this.signal);
+    }
+    await sleep(Math.max(0, 260 - (Date.now() - t)), this.signal);
     this.emit({ type: "tool_call", id, name, input });
     const t0 = Date.now();
     const r = await runTool(name, input, { ledger: () => this.ledger });

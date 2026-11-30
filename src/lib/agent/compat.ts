@@ -96,6 +96,7 @@ async function step(client: OpenAI, messages: Msg[], emit: Emit, signal: AbortSi
     const stream = await client.chat.completions.create({ ...body, stream: true, stream_options: { include_usage: true } }, { signal });
     let usage: CompatUsage | null = null;
     let model = cfg.model;
+    const sentArgs: number[] = [];
     try {
       for await (const chunk of stream) {
         if (chunk.usage) usage = chunk.usage;
@@ -122,6 +123,12 @@ async function step(client: OpenAI, messages: Msg[], emit: Emit, signal: AbortSi
             emit({ type: "tool_start", id: calls[i].id, name: calls[i].name });
           }
           calls[i].args += tc.function?.arguments ?? "";
+          // 把还没发给前端的参数片段补发出去（工具名偶尔比参数晚到，所以按「已发长度」补，不按单片发）
+          const sent = sentArgs[i] ?? 0;
+          if (calls[i].name && calls[i].args.length > sent) {
+            emit({ type: "tool_input", id: calls[i].id, delta: calls[i].args.slice(sent) });
+            sentArgs[i] = calls[i].args.length;
+          }
         }
         if (choice.finish_reason) finish = choice.finish_reason;
       }

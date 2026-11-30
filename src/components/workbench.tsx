@@ -5,7 +5,8 @@ import { TOOL_LABELS } from "@/lib/agent/labels";
 import type { AgentEvent, ToolView } from "@/lib/agent/types";
 import { pct, tokens, yuan } from "./format";
 import { RAMP_GRADIENT, MiniWafer, WaferMap, countBins, densityMax } from "./wafer";
-import { ReportCard, ToolViewBody, download } from "./views";
+import { ReportCard, ReportDraftCard, ToolViewBody, download, toReportDraft } from "./views";
+import { parsePartialJson } from "@/lib/partial-json";
 import { AccessGate } from "./gate";
 
 export interface LotCard {
@@ -27,7 +28,8 @@ type Item =
   | { key: number; kind: "user"; text: string }
   | { key: number; kind: "text"; text: string }
   | { key: number; kind: "thinking"; text: string }
-  | { key: number; kind: "tool"; id: string; name: string; input?: unknown; status: "running" | "ok" | "error"; summary?: string; view?: ToolView; ms?: number }
+  // draft：流式到达、还没拼完整的参数 JSON 原文（写 8D 报告时用来边写边渲染）
+  | { key: number; kind: "tool"; id: string; name: string; input?: unknown; draft?: string; status: "running" | "ok" | "error"; summary?: string; view?: ToolView; ms?: number }
   | { key: number; kind: "notice"; text: string; tone: "info" | "error" }
   | { key: number; kind: "usage"; usage: UsageEvent; session: { runs: number; total: number; cny: number | null } | null };
 
@@ -58,15 +60,18 @@ function reduce(s: LogState, a: Action): LogState {
     }
     case "tool_start":
       return push({ kind: "tool", id: a.id, name: a.name, status: "running" });
+    case "tool_input":
     case "tool_call":
     case "tool_result": {
       const idx = s.items.findLastIndex((x) => x.kind === "tool" && x.id === a.id);
       if (idx < 0) return s;
       const cur = s.items[idx] as Extract<Item, { kind: "tool" }>;
       const upd =
-        a.type === "tool_call"
-          ? { ...cur, input: a.input }
-          : { ...cur, status: a.ok ? ("ok" as const) : ("error" as const), summary: a.summary, view: a.view, ms: a.ms };
+        a.type === "tool_input"
+          ? { ...cur, draft: (cur.draft ?? "") + a.delta }
+          : a.type === "tool_call"
+            ? { ...cur, input: a.input, draft: undefined }
+            : { ...cur, status: a.ok ? ("ok" as const) : ("error" as const), summary: a.summary, view: a.view, ms: a.ms };
       const items = s.items.slice();
       items[idx] = upd;
       return { ...s, items };
@@ -103,7 +108,12 @@ function reduce(s: LogState, a: Action): LogState {
 // ---------- 对话日志（导出给开发者排查问题用） ----------
 
 // 每一轮对话：发了什么、服务端按顺序推回来哪些事件。t 是事件距本轮开始的毫秒数
-type TraceEvent = (Exclude<AgentEvent, { type: "text" | "thinking" | "history" }> | { type: "text" | "thinking"; text: string } | { type: "history"; messages: number }) & { t: number };
+type TraceEvent = (
+  | Exclude<AgentEvent, { type: "text" | "thinking" | "history" | "tool_input" }>
+  | { type: "text" | "thinking"; text: string }
+  | { type: "history"; messages: number }
+  | { type: "tool_input"; id: string; chars: number }
+) & { t: number };
 
 interface TraceTurn {
   turn: number;
@@ -122,6 +132,10 @@ function record(turn: TraceTurn, e: AgentEvent) {
   if (e.type === "text" || e.type === "thinking") {
     if (last?.type === e.type) last.text += e.delta;
     else turn.events.push({ type: e.type, text: e.delta, t });
+  } else if (e.type === "tool_input") {
+    // 工具参数的流式片段只记字数（完整参数在随后的 tool_call 里），连续片段合成一条
+    if (last?.type === "tool_input" && last.id === e.id) last.chars += e.delta.length;
+    else turn.events.push({ type: "tool_input", id: e.id, chars: e.delta.length, t });
   } else if (e.type === "history") {
     // 完整的模型对话记录在导出时统一附在最后，这里只记一笔条数，免得重复
     turn.events.push({ type: "history", messages: e.messages.length, t });
@@ -1027,6 +1041,23 @@ function ToolCard({
       : [];
   const isReport = item.view?.kind === "report";
   const running = item.status === "running";
+  // 写 8D 报告时，参数一边流过来一边解析，把写到一半的报告先排出来；参数到齐后（自检期间）直接用完整参数
+  const draft = useMemo(
+    () => (running && item.name === "publish_8d_report" ? toReportDraft(item.input ?? parsePartialJson(item.draft ?? "")) : null),
+    [running, item.name, item.input, item.draft],
+  );
+  const drafting = draft != null && item.input == null;
+  const status = !running
+    ? item.summary
+    : draft && (draft.chars > 0 || item.input)
+      ? drafting
+        ? `正在起草报告，已写 ${draft.chars} 字`
+        : "报告写完了，正在发布前自检"
+      : item.input
+        ? "正在取数和计算"
+        : item.draft
+          ? "正在填写调用参数"
+          : "正在准备调用参数";
 
   return (
     <div className={`relative rounded-xl border bg-paper transition-colors ${running ? "border-amber shadow-[0_0_0_3px_#fcefc7]" : "border-line-soft"}`}>
@@ -1049,7 +1080,7 @@ function ToolCard({
             ))}
           </div>
           <p className={`mt-0.5 text-xs leading-relaxed ${item.status === "error" ? "text-critical" : item.view?.kind === "review" ? "font-medium text-warn" : "text-ink-2"}`}>
-            {running ? (item.input ? "正在取数和计算" : "正在准备调用参数") : item.summary}
+            {status}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted">
@@ -1079,6 +1110,11 @@ function ToolCard({
               )}
             </div>
           )}
+        </div>
+      )}
+      {draft && (draft.chars > 0 || item.input != null) && (
+        <div className="px-2 pb-2">
+          <ReportDraftCard draft={draft} writing={drafting} />
         </div>
       )}
       {isReport && item.view?.kind === "report" && (

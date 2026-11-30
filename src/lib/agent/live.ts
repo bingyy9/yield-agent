@@ -51,12 +51,22 @@ export async function runLive(history: Msg[], emit: Emit, signal: AbortSignal, m
         );
         stream.on("thinking", (delta) => emit({ type: "thinking", delta }));
         stream.on("text", (delta) => emit({ type: "text", delta }));
+        // 流里的参数片段只带 block 的序号（index），不带工具 id，所以先记一张「序号 → id」的表
+        const toolIds = new Map<number, string>();
         stream.on("streamEvent", (event) => {
           if (event.type === "message_start") partial = { model: event.message.model, tokens: tokensOf(event.message.usage) };
           if (event.type === "message_delta" && partial) partial.tokens.output = event.usage.output_tokens ?? partial.tokens.output;
+          if (event.type === "content_block_delta" && event.delta.type === "input_json_delta") {
+            const id = toolIds.get(event.index);
+            if (id && event.delta.partial_json) emit({ type: "tool_input", id, delta: event.delta.partial_json });
+            return;
+          }
           if (event.type !== "content_block_start") return;
           const block = event.content_block;
-          if (block.type === "tool_use") emit({ type: "tool_start", id: block.id, name: block.name });
+          if (block.type === "tool_use") {
+            toolIds.set(event.index, block.id);
+            emit({ type: "tool_start", id: block.id, name: block.name });
+          }
           if (block.type === "fallback") emit({ type: "fallback", from: block.from.model, to: block.to.model });
         });
         message = await stream.finalMessage();

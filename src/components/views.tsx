@@ -532,9 +532,9 @@ export function download(name: string, text: string, type = "text/markdown") {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function Section({ code, title, children }: { code: string; title: string; children: React.ReactNode }) {
+function Section({ code, title, children, dim }: { code: string; title: string; children: React.ReactNode; dim?: boolean }) {
   return (
-    <section className="grid gap-x-4 gap-y-1 border-t border-line-soft py-3.5 sm:grid-cols-[6.5rem_minmax(0,1fr)]">
+    <section className={`grid gap-x-4 gap-y-1 border-t border-line-soft py-3.5 sm:grid-cols-[6.5rem_minmax(0,1fr)] ${dim ? "opacity-45" : ""}`}>
       <h4 className="text-[13px] font-semibold text-ink">
         <span className="mr-1.5 text-muted num">{code}</span>
         {title}
@@ -544,12 +544,12 @@ function Section({ code, title, children }: { code: string; title: string; child
   );
 }
 
-function Bullets({ items }: { items: string[] }) {
+function Bullets({ items, caret }: { items: string[]; caret?: boolean }) {
   return (
     <ul className="space-y-1">
       {items.map((x, i) => (
         <li key={i} className="relative pl-3.5 before:absolute before:top-[0.6em] before:left-0 before:size-1.5 before:rounded-full before:bg-line">
-          {x}
+          <span className={caret && i === items.length - 1 ? "caret" : undefined}>{x}</span>
         </li>
       ))}
     </ul>
@@ -635,4 +635,128 @@ export function ReportCard({ report: r }: { report: Report8D }) {
       </div>
     </article>
   );
+}
+
+// ---------- 边写边出的报告草稿 ----------
+
+/** 写到一半的 8D 报告：工具参数（snake_case）里已经出现的字段，类型不对的一律当作还没写 */
+export interface ReportDraft {
+  title?: string;
+  severity?: Report8D["severity"];
+  lotIds?: string[];
+  d2Problem?: string;
+  d3Containment?: string[];
+  d4RootCause?: string;
+  evidence?: string[];
+  d5Corrective?: string[];
+  d7Preventive?: string[];
+  confidence?: number;
+  /** 模型正在写的字段（参数里最后出现的那个键），光标就闪在这里 */
+  current?: string;
+  /** 报告里已经写出来的字数，给标题栏的进度提示用 */
+  chars: number;
+}
+
+export function toReportDraft(input: unknown): ReportDraft {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { chars: 0 };
+  const o = input as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined);
+  const severity = str(o.severity);
+  const d: ReportDraft = {
+    title: str(o.title),
+    severity: severity && severity in SEVERITY ? (severity as Report8D["severity"]) : undefined,
+    lotIds: strs(o.lot_ids),
+    d2Problem: str(o.d2_problem),
+    d3Containment: strs(o.d3_containment),
+    d4RootCause: str(o.d4_root_cause),
+    evidence: strs(o.evidence),
+    d5Corrective: strs(o.d5_corrective),
+    d7Preventive: strs(o.d7_preventive),
+    confidence: typeof o.confidence === "number" && o.confidence >= 0 && o.confidence <= 1 ? o.confidence : undefined,
+    current: Object.keys(o).at(-1),
+    chars: 0,
+  };
+  for (const v of [d.title, d.d2Problem, d.d4RootCause, ...[d.d3Containment, d.evidence, d.d5Corrective, d.d7Preventive].flat()]) {
+    d.chars += v?.length ?? 0;
+  }
+  return d;
+}
+
+/**
+ * 模型生成 publish_8d_report 参数时，把已经写出来的部分按正式报告的版式先排出来。
+ * writing=true 表示参数还在流式到达（光标闪在正在写的字段上）；false 表示写完了，正在发布前自检。
+ */
+export function ReportDraftCard({ draft: d, writing }: { draft: ReportDraft; writing: boolean }) {
+  const at = (key: string) => writing && d.current === key;
+  const text = (v: string | undefined, key: string) => (v ? <span className={at(key) ? "caret" : undefined}>{v}</span> : <Pending />);
+  const list = (v: string[] | undefined, key: string) => (v?.length ? <Bullets items={v} caret={at(key)} /> : <Pending />);
+  const sev = d.severity && SEVERITY[d.severity];
+  return (
+    <article aria-busy={writing} className="overflow-hidden rounded-xl border border-dashed border-ink/25 bg-white">
+      <header className="border-b border-line-soft px-5 pt-4 pb-3.5">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="font-semibold text-ink">8D 报告</span>
+          {sev && (
+            <span className="rounded-full px-2 py-0.5 font-medium" style={{ background: sev.bg, color: sev.fg }}>
+              {sev.label}
+            </span>
+          )}
+          <span className="text-muted">{writing ? "正在起草，内容还会变" : "写完了，正在发布前自检"}</span>
+        </div>
+        <h3 className="mt-2 text-lg leading-snug font-semibold text-balance text-ink">
+          {d.title ? <span className={at("title") ? "caret" : undefined}>{d.title}</span> : <span className="text-muted/70">标题还没写</span>}
+        </h3>
+        {(d.lotIds?.length || d.confidence != null) && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-ink-2">
+            {!!d.lotIds?.length && (
+              <span>
+                涉及批次 <span className="font-medium text-ink num">{d.lotIds.join("、")}</span>
+              </span>
+            )}
+            {d.confidence != null && (
+              <span className="flex items-center gap-2">
+                根因置信度
+                <span className="relative inline-block h-1.5 w-20 rounded-full bg-line-soft">
+                  <span className="absolute inset-y-0 left-0 rounded-full bg-ink" style={{ width: `${d.confidence * 100}%` }} />
+                </span>
+                <span className="font-medium text-ink num">{Math.round(d.confidence * 100)}%</span>
+              </span>
+            )}
+          </div>
+        )}
+      </header>
+      <div className="px-5 pb-2">
+        <Section code="D2" title="问题描述" dim={d.d2Problem == null}>
+          {text(d.d2Problem, "d2_problem")}
+        </Section>
+        <Section code="D3" title="临时围堵" dim={d.d3Containment == null}>
+          {list(d.d3Containment, "d3_containment")}
+        </Section>
+        <Section code="D4" title="根本原因" dim={d.d4RootCause == null}>
+          <p className="text-ink">{text(d.d4RootCause, "d4_root_cause")}</p>
+          {!!d.evidence?.length && (
+            <ol className="mt-2.5 space-y-1.5">
+              {d.evidence.map((e, i, all) => (
+                <li key={i} className="grid grid-cols-[1.25rem_minmax(0,1fr)] text-xs leading-relaxed">
+                  <span className="text-muted num">{i + 1}</span>
+                  <span className={at("evidence") && i === all.length - 1 ? "caret" : undefined}>{e}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </Section>
+        <Section code="D5" title="纠正措施" dim={d.d5Corrective == null}>
+          {list(d.d5Corrective, "d5_corrective")}
+        </Section>
+        <Section code="D7" title="预防再发" dim={d.d7Preventive == null}>
+          {list(d.d7Preventive, "d7_preventive")}
+        </Section>
+      </div>
+    </article>
+  );
+}
+
+function Pending() {
+  return <span className="text-muted">待写</span>;
 }

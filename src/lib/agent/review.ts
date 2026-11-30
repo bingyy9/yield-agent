@@ -2,7 +2,7 @@
 // 查三件事：① 批次和 find_exposed_lots 对不上 ② 引用了知识库里不存在 / 没读过的章节 ③ 写了工具从没返回过的数字。
 // 发现问题不直接发布，而是把问题清单当作工具结果还给模型，让它改完再发（最多退回 MAX_REVIEW_ROUNDS 次）。
 import { getDocument } from "../rag/search";
-import { Pool, findCites, maskIds, sameSection, sentences, tokenize, traceNumbers } from "./numbers";
+import { Pool, findCites, maskIds, passDateIn, sameSection, sentences, tokenize, traceNumbers } from "./numbers";
 import type { ReviewIssue } from "./types";
 
 /** 最多退回几次。到了上限还没改好就照常发布，没改完的问题附在报告上给人看，免得模型反复改个没完 */
@@ -240,14 +240,8 @@ function checkLots(r: ReportDraft, calls: LedgerCall[]): ReviewIssue[] {
         if (total && +total[1] !== got.length) add(`${where} ${id} 列了 ${got.length} 个片号，却写「共 ${total[1]} 片」。`);
       }
 
-      for (const t of tokenize(seg)) {
-        if (t.kind !== "date") continue;
-        const around = seg.slice(Math.max(0, t.index - 6), t.index + t.raw.length + 6);
-        // CP / 投片日期不是过站日期；since、自 X 起这类是查询区间，也不是这一批的日期
-        if (/CP|投片|测试|入库|since|until|自|从|起|以来|截至/i.test(around)) continue;
-        if (t.key !== mmdd(l.date)) add(`${where} ${id} 的日期写成「${t.raw}」，${src} 里它的过站日期是 ${l.date}。`);
-        break;
-      }
+      const t = passDateIn(seg);
+      if (t && t.key !== mmdd(l.date)) add(`${where} ${id} 的日期写成「${t.raw}」，${src} 里它的过站日期是 ${l.date}。`);
     });
   }
   return out;

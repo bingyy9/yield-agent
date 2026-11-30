@@ -176,6 +176,21 @@ export interface Located {
   context: string;
 }
 
+/**
+ * 批次号后面这一段里写的「过站日期」：取第一个日期，但跳过 CP / 投片日期，
+ * 以及 since、自 X 起这类查询区间——它们都不是这一批过问题工序的日期。
+ * 发布前自检和评分脚本共用，免得一个说对、一个说错。
+ */
+export function passDateIn(seg: string): Token | null {
+  for (const t of tokenize(seg)) {
+    if (t.kind !== "date") continue;
+    const around = seg.slice(Math.max(0, t.index - 6), t.index + t.raw.length + 6);
+    if (/CP|投片|测试|入库|since|until|自|从|起|以来|截至/i.test(around)) continue;
+    return t;
+  }
+  return null;
+}
+
 // ---------- 知识库引用 ----------
 
 /**

@@ -16,7 +16,7 @@ import path from "node:path";
 import { runTool } from "../src/lib/agent/tools";
 import { HIDDEN_RULES, findTool } from "../src/lib/fab/core";
 import { loadCorpus } from "../src/lib/rag/corpus";
-import { Pool, findCites, maskIds, sameSection, tokenize, traceNumbers } from "../src/lib/agent/numbers";
+import { Pool, findCites, maskIds, passDateIn, sameSection, tokenize, traceNumbers } from "../src/lib/agent/numbers";
 import { ledgerFromMessages } from "../src/lib/agent/review";
 
 // ---------- 日志结构（只声明评分用到的字段） ----------
@@ -368,7 +368,7 @@ async function evaluate(file: string): Promise<Result> {
       for (const l of truth.lots) {
         const i = d3.toUpperCase().indexOf(l.lotId);
         if (i < 0) continue;
-        const near = tokenize(d3.slice(i, i + 40)).find((t) => t.kind === "date");
+        const near = passDateIn(d3.slice(i, i + 40)); // 和发布前自检同一条规则：CP / 投片日期不算
         if (near) checks.push({ ok: near.key === toMMDD(l.date), what: `${l.lotId} 日期 ${near.raw}（应为 ${l.date}）` });
       }
       // 逐批列出的片号（#1、#4…）要和这批真正经过问题腔体的片号一模一样

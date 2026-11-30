@@ -9,10 +9,10 @@ import {
   radialProfile,
   stackedMap,
 } from "../fab/analysis";
-import { BASELINE_YIELD, BINS, BinId, FAIL_BINS, STEP_BY_ID, TODAY, findTool } from "../fab/core";
+import { BASELINE_YIELD, BINS, BinId, FAIL_BINS, ROUTE, STEP_BY_ID, TODAY, findTool } from "../fab/core";
 import { queryEvents } from "../fab/equipment";
 import { MetrologyParam, PARAM_META, queryMetrology } from "../fab/metrology";
-import { Wafer, allLots, getLot, testedLots } from "../fab/wafers";
+import { Lot, Wafer, allLots, getLot, testedLots } from "../fab/wafers";
 import { getDocument, listDocuments, searchKnowledge } from "../rag/search";
 import type { KbDocType } from "../rag/types";
 import type { Report8D, ToolView } from "./types";
@@ -37,6 +37,16 @@ function requireTestedLot(id: string) {
   return lot;
 }
 
+// 批次在每道已完成工序的过站记录：同一批次同一天过站，片子分在不同腔体
+function lotRoute(lot: Lot) {
+  return ROUTE.filter((step) => lot.wafers[0].route[step.id]).map((step) => {
+    const chambers: Record<string, number[]> = {};
+    for (const w of lot.wafers) (chambers[w.route[step.id].chamber] ??= []).push(w.slot);
+    const first = lot.wafers[0].route[step.id];
+    return { step: `${step.id} ${step.name}`, tool: first.tool, date: first.date, chambers };
+  });
+}
+
 function focusRate(w: Wafer, bin: BinId) {
   let n = 0;
   for (const b of w.bins!) if (b === bin) n++;
@@ -48,7 +58,7 @@ function focusRate(w: Wafer, bin: BinId) {
 const listLots = {
   name: "list_lots",
   description:
-    "列出 D1b LPDDR5 16Gb 产品近期所有批次：状态（CP 完成 / 在制）、投片日、CP 日期、当前完成工序、批次良率。用于先掌握全局，找出良率异常的批次。",
+    "列出 D1b LPDDR5 16Gb 产品近期所有批次：状态（CP 完成 / 在制）、投片日、CP 日期、当前完成工序、批次良率。用于先掌握全局，找出良率异常的批次。注意投片日不是各工序的过站日，过站日期和腔体用 get_lot_summary 查。",
   schema: z.object({
     status: z.enum(["全部", "CP 完成", "在制"]).optional().describe("按状态筛选，默认全部"),
   }),
@@ -70,6 +80,7 @@ const listLots = {
         baselineYield: BASELINE_YIELD,
         lots: lots.map((l) => ({ ...l, yield: l.yield === null ? null : +l.yield.toFixed(4) })),
         lowYieldLots: flagged.map((l) => l.id),
+        note: "start 是投片日期。各工序在投片后的不同天数过站（例如 5100 存储节点刻蚀在投片后第 24 天），判断批次是否在某设备事件之后过站，要看 get_lot_summary 返回的 route。",
       },
       view: { kind: "lots", lots, baseline: BASELINE_YIELD },
       summary: `${lots.length} 个批次，${flagged.length} 个良率低于基线 3 个百分点以上`,
@@ -80,7 +91,7 @@ const listLots = {
 const lotSummary = {
   name: "get_lot_summary",
   description:
-    "获取单个已完成 CP 测试批次的良率概况：批次良率、各失效 Bin 的失效率与近期基线（其他批次中位数）的对比、每片晶圆良率。用于判断是哪类失效拉低了良率。",
+    "获取单个已完成 CP 测试批次的良率概况：批次良率、各失效 Bin 的失效率与近期基线（其他批次中位数）的对比、每片晶圆良率，以及每道工序的过站日期、设备和各腔体处理的片号（route）。用于判断是哪类失效拉低了良率、这批在什么时候经过了哪台设备。",
   schema: z.object({ lot_id: z.string().describe("批次号，如 N3B417") }),
   run({ lot_id }: { lot_id: string }): ToolOutput {
     const lot = requireTestedLot(lot_id);
@@ -107,6 +118,7 @@ const lotSummary = {
           +Math.min(...waferYields.map((w) => w.yield)).toFixed(3),
           +Math.max(...waferYields.map((w) => w.yield)).toFixed(3),
         ],
+        route: lotRoute(lot),
       },
       view: { kind: "lotSummary", lotId: lot.id, yield: lot.yield!, baseline: BASELINE_YIELD, pareto, waferYields },
       summary: `良率 ${pct(lot.yield!)}；${BINS[top.bin].short} 失效率 ${pct(top.rate, 2)}，基线 ${pct(top.baseline, 2)}`,
@@ -259,10 +271,18 @@ const equipmentLog = {
   },
 };
 
+const metroTools = (p: MetrologyParam) => STEP_BY_ID[PARAM_META[p].step].tools.map((t) => t.id);
+const METRO_PARAMS = (Object.keys(PARAM_META) as MetrologyParam[])
+  .map((p) => {
+    const m = PARAM_META[p];
+    return `${p}（${m.name}，${m.sites.length > 2 ? `${m.sites.length} 个径向位置` : m.sites.join("与")}；工序 ${m.step} ${stepName(m.step)}，设备 ${metroTools(p).join("、")}）`;
+  })
+  .join("；");
+
 const metrology = {
   name: "query_inline_metrology",
   description:
-    "查询在线量测数据。参数：SN_BOTTOM_CD（存储节点刻蚀后底部 CD，5 个径向位置）、CMP_DEFECT（存储节点接触 CMP 后缺陷数，总数与划伤类）、TIN_THICKNESS（TiN 顶电极厚度，5 个径向位置）。返回按腔体汇总的各位置均值；给出 split_date 时同时对比该日期前后。",
+    `查询在线量测数据，每个参数只在对应工序的设备上有数据：${METRO_PARAMS}。返回按腔体汇总的各位置均值和数据覆盖的日期范围；给出 split_date 时每个腔体再按该日期拆成前后两组。验证设备事件（如 PM）的影响时，split_date 应填事件日期。`,
   schema: z.object({
     parameter: z.enum(["SN_BOTTOM_CD", "CMP_DEFECT", "TIN_THICKNESS"]),
     tool_id: z.string().optional().describe("只看某台设备"),
@@ -273,7 +293,16 @@ const metrology = {
   run(input: { parameter: MetrologyParam; tool_id?: string; start_date?: string; end_date?: string; split_date?: string }): ToolOutput {
     const meta = PARAM_META[input.parameter];
     const points = queryMetrology(input.parameter, input.tool_id, input.start_date, input.end_date);
-    if (!points.length) throw new ToolError("所选条件下没有量测数据。");
+    if (!points.length) {
+      const tools = metroTools(input.parameter);
+      if (input.tool_id && !tools.includes(input.tool_id.toUpperCase())) {
+        throw new ToolError(`${input.parameter} 在工序 ${meta.step} ${stepName(meta.step)} 量测，只有 ${tools.join("、")} 有数据；${input.tool_id} 不做这道工序。`);
+      }
+      const all = queryMetrology(input.parameter, input.tool_id);
+      throw new ToolError(
+        all.length ? `所选日期范围内没有量测数据。${input.tool_id?.toUpperCase() ?? "全部设备"} 的 ${input.parameter} 数据覆盖 ${all[0].date} 至 ${all.at(-1)!.date}。` : "所选条件下没有量测数据。",
+      );
+    }
     const mean = (rows: typeof points) =>
       meta.sites.map((_, i) => +(rows.reduce((s, p) => s + p.values[i], 0) / rows.length).toFixed(2));
     const groups = new Map<string, typeof points>();
@@ -285,7 +314,14 @@ const metrology = {
     const summaryRows = [...groups].sort((a, b) => a[0].localeCompare(b[0])).map(([group, rows]) => {
       const m = mean(rows);
       const oos = rows.filter((p) => p.values.some((v) => (meta.lsl !== undefined && v < meta.lsl) || (meta.usl !== undefined && v > meta.usl))).length;
-      return { group, n: rows.length, mean: Object.fromEntries(meta.sites.map((s, i) => [s, m[i]])), outOfSpecWafers: oos };
+      return {
+        group,
+        n: rows.length,
+        dates: [rows[0].date, rows.at(-1)!.date],
+        lots: [...new Set(rows.map((p) => p.lotId))],
+        mean: Object.fromEntries(meta.sites.map((s, i) => [s, m[i]])),
+        outOfSpecWafers: oos,
+      };
     });
     const oosTotal = summaryRows.reduce((s, r) => s + r.outOfSpecWafers, 0);
     return {

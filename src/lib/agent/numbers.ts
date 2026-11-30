@@ -178,13 +178,22 @@ export interface Located {
 
 // ---------- 知识库引用 ----------
 
-/** 报告里的知识库引用：文档编号，后面可能跟 §章节（多个章节用 / 隔开） */
-export const CITE = /\b(FA-\d{4}-\d{3}|(?:SOP|MAN|MECH|OCAP)-[A-Z]+-[A-Z0-9]+)\b(?:\s*§\s*([^\]】）)(（，,；;。、\n]+))?/g;
+/**
+ * 报告里的知识库引用：文档编号，后面可能跟 §章节。
+ * 多个章节可以用 / 或 、 隔开，后面的章节前面可以再写一个 §，比如
+ * 「SOP-ETCH-012 §复机认证必检项 / §放行与豁免规则」和「… §A、§B」都算两个章节。
+ */
+const SEC = "[^\\]】）)(（，,；;。、\\n]+";
+export const CITE = new RegExp(
+  `\\b(FA-\\d{4}-\\d{3}|(?:SOP|MAN|MECH|OCAP)-[A-Z]+-[A-Z0-9]+)\\b(?:\\s*§\\s*(${SEC}(?:、\\s*§${SEC})*))?`,
+  "g",
+);
 
 export function findCites(text: string) {
   const cites = new Map<string, { doc: string; section: string | null }>();
   for (const m of text.matchAll(CITE)) {
-    const secs = m[2] ? m[2].split("/").map((x) => x.trim()).filter(Boolean) : [null];
+    // 拆开多个章节，并去掉每个章节前面多写的 §（不去掉的话会被当成「§§章节名」）
+    const secs = m[2] ? m[2].split(/[/、]/).map((x) => x.replace(/^\s*§/, "").trim()).filter(Boolean) : [null];
     for (const sec of secs) cites.set(`${m[1]}§${sec ?? ""}`, { doc: m[1], section: sec });
   }
   // 同一篇文档既有带章节的引用、又有光写编号的提及，只算带章节的

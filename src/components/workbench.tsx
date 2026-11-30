@@ -112,7 +112,7 @@ type TraceEvent = (
   | Exclude<AgentEvent, { type: "text" | "thinking" | "history" | "tool_input" }>
   | { type: "text" | "thinking"; text: string }
   | { type: "history"; messages: number }
-  | { type: "tool_input"; id: string; chars: number }
+  | { type: "tool_input"; id: string; chars: number; parts: number; until: number }
 ) & { t: number };
 
 interface TraceTurn {
@@ -133,9 +133,13 @@ function record(turn: TraceTurn, e: AgentEvent) {
     if (last?.type === e.type) last.text += e.delta;
     else turn.events.push({ type: e.type, text: e.delta, t });
   } else if (e.type === "tool_input") {
-    // 工具参数的流式片段只记字数（完整参数在随后的 tool_call 里），连续片段合成一条
-    if (last?.type === "tool_input" && last.id === e.id) last.chars += e.delta.length;
-    else turn.events.push({ type: "tool_input", id: e.id, chars: e.delta.length, t });
+    // 工具参数的流式片段只记字数（完整参数在随后的 tool_call 里），连续片段合成一条。
+    // parts 是一共来了几段，t 到 until 是第一段到最后一段的时间——能看出参数是边写边到，还是一次性到的
+    if (last?.type === "tool_input" && last.id === e.id) {
+      last.chars += e.delta.length;
+      last.parts++;
+      last.until = t;
+    } else turn.events.push({ type: "tool_input", id: e.id, chars: e.delta.length, parts: 1, until: t, t });
   } else if (e.type === "history") {
     // 完整的模型对话记录在导出时统一附在最后，这里只记一笔条数，免得重复
     turn.events.push({ type: "history", messages: e.messages.length, t });

@@ -27,12 +27,12 @@ export interface Token {
   decimals: number;
   sci: boolean;
   percent: boolean;
-  /** 日期统一成 MM-DD，时间是 HH:MM */
+  /** 日期统一成 MM-DD，时间是 HH:MM。「9 月 28 日」「2026 年 10 月 7 日」这种带空格的写法也认 */
   key: string;
 }
 
-const FULL_DATE = /(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?/g;
-const SHORT_DATE = /(?<![\d.\-])(\d{1,2})月(\d{1,2})日?|(?<![\w.\-])(0[1-9]|1[0-2])[-/](\d{2})(?![\d.\-])/g;
+const FULL_DATE = /(20\d{2})(?:[-/.]|\s*年\s*)(\d{1,2})(?:[-/.]|\s*月\s*)(\d{1,2})(?:\s*日)?/g;
+const SHORT_DATE = /(?<![\d.\-])(\d{1,2})\s*月\s*(\d{1,2})(?:\s*日)?|(?<![\w.\-/])(0[1-9]|1[0-2])[-/](\d{2})(?![\d.\-/])/g;
 const TIME = /(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])/g;
 const NUMBER = /(?<![\w.])(\d+(?:\.\d+)?)(?:\s*[×xX*]\s*10\s*\^?\s*([⁻−-]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[−-]?\d+)|[eE]([+−-]?\d+))?(\s*%)?/g;
 
@@ -206,13 +206,13 @@ export function lotSegments(text: string): { id: string; seg: string }[] {
 }
 
 /**
- * 一段里逐个列出的片号：「片号 1、4、7」「slot 3、6」「#3、#6」。写成范围（1~13）的不算。
+ * 一段里逐个列出的片号：「片号 1、4、7」「slot 3、6」「slot 2/6/10」「#3、#6」。写成范围（1~13）的不算。
  * 片号最多两位数：「片号 1、4，2026-10-22 过站」里的 2026 不能被当成下一个片号。
  * total 是紧跟在后面的「共 N 片」，没写就是 null。
  */
 export function slotListsIn(seg: string): { slots: number[]; total: number | null }[] {
   const out: { slots: number[]; total: number | null }[] = [];
-  for (const m of seg.matchAll(/(?:(?:片号|slot)\s*[:：为]?\s*#?|#)\s*\d{1,2}(?!\d)(?:\s*[,，、]\s*#?\s*\d{1,2}(?!\d))+/gi)) {
+  for (const m of seg.matchAll(/(?:(?:片号|slot)\s*[:：为]?\s*#?|#)\s*\d{1,2}(?!\d)(?:\s*[,，、/]\s*#?\s*\d{1,2}(?!\d))+/gi)) {
     const end = m.index! + m[0].length;
     if (/^\s*[…~～\-至到]/.test(seg.slice(end, end + 3)) || /[…~～]/.test(m[0])) continue;
     const slots = [...m[0].replace(/^(?:片号|slot)/i, "").matchAll(/\d+/g)].map((x) => +x[0]);

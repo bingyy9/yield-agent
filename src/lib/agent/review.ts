@@ -122,36 +122,68 @@ const slotText = (xs: number[]) => xs.map((x) => `#${x}`).join("、");
 
 export function reviewReport(r: ReportDraft, ledger: Ledger): ReviewIssue[] {
   const ok = ledger.calls.filter((c) => c.ok && c.name !== "publish_8d_report");
-  const issues = [...checkLots(r, ok), ...checkCites(r, ok), ...checkNumbers(r, ok, ledger.texts)];
+  const asked = lotIdsIn(ledger.texts.at(-1) ?? ""); // 只看最近一次提问，追问时不拿上一轮的批次来要求
+  const issues = [...checkLots(r, ok, asked), ...checkCites(r, ok), ...checkNumbers(r, ok, ledger.texts)];
   const seen = new Set<string>();
   return issues.filter((x) => !seen.has(x.text) && !!seen.add(x.text));
 }
 
-// ① 批次：lot_ids、D3 / 证据里的批数、片数、片号、过站日期，都要和最近一次 find_exposed_lots 一致
-function checkLots(r: ReportDraft, calls: LedgerCall[]): ReviewIssue[] {
+// ① 批次：lot_ids、D3 / 证据里的批数、片数、片号、过站日期，都要和 find_exposed_lots 一致。
+// 每个设备腔体取最近一次查询；报告里点名了哪几个腔体就核对哪几个（一份报告可能同时处理两个腔体，lot_ids 是它们的并集）
+function exposuresFor(r: ReportDraft, calls: LedgerCall[]): Exposure[] {
+  const latest = new Map<string, Exposure>();
+  for (const c of calls) {
+    const e = c.name === "find_exposed_lots" ? (c.output as Exposure | undefined) : undefined;
+    if (!e?.lots) continue;
+    const key = `${e.tool} ${e.chamber}`.toUpperCase();
+    latest.delete(key); // 重新插入，让 Map 的顺序 = 最后一次查询的先后
+    latest.set(key, e);
+  }
+  const all = [...latest.values()];
+  if (all.length <= 1) return all;
+  const text = [r.title, r.d2_problem, r.d4_root_cause, ...r.d3_containment].join("\n").toUpperCase();
+  const esc = (s: string) => s.toUpperCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // 「ETCH-07 C」「ETCH-07 腔体 C」「CMP-03 抛光头部 H2」都算点名
+  const named = all.filter((e) => new RegExp(`${esc(e.tool)}[^\\dA-Z\\n。；]{0,6}${esc(e.chamber)}(?![A-Z0-9])`).test(text));
+  if (named.length) return named;
+  const byTool = all.filter((e) => text.includes(e.tool.toUpperCase()));
+  return byTool.length ? byTool : [all.at(-1)!];
+}
+
+function checkLots(r: ReportDraft, calls: LedgerCall[], asked: string[]): ReviewIssue[] {
   const out: ReviewIssue[] = [];
   const add = (text: string) => out.push({ kind: "lots", text });
-  const exp = calls.filter((c) => c.name === "find_exposed_lots").at(-1)?.output as Exposure | undefined;
-  if (!exp?.lots) {
+  const exps = exposuresFor(r, calls);
+  if (!exps.length) {
     // 确实没有设备根因、不需要围堵的报告，D3 里写明了就不拦
     if (!/无需围堵|不需要围堵|无需扣留|不涉及围堵/.test(r.d3_containment.join("\n")))
       add("还没有调用 find_exposed_lots 查影响范围，lot_ids 和 D3 围堵无从核对。先查清受影响的批次和片号再发布；如果这次确实不需要围堵，在 D3 里写明原因。");
     return out;
   }
-  const src = `find_exposed_lots（${exp.tool} ${exp.chamber}，since ${exp.since}${exp.until ? `，until ${exp.until}` : ""}）`;
-  const byId = new Map(exp.lots.map((l) => [l.lotId, l]));
-  const wip = exp.lots.filter((l) => l.status === "在制");
-  const tested = exp.lots.filter((l) => l.status !== "在制");
+  const label = (e: Exposure) => `${e.tool} ${e.chamber}，since ${e.since}${e.until ? `，until ${e.until}` : ""}`;
+  const src = `find_exposed_lots（${exps.map(label).join("；")}）`;
+  // 同一批次可能在两个腔体的结果里都出现（不同工序、不同片号），核对时任一条对上就算对
+  const byId = new Map<string, ExposedLot[]>();
+  for (const e of exps) for (const l of e.lots) byId.set(l.lotId, [...(byId.get(l.lotId) ?? []), l]);
+  const lots = [...byId.values()].map((ls) => ls[0]);
+  const wip = lots.filter((l) => l.status === "在制");
   const sum = (ls: ExposedLot[]) => ls.reduce((a, l) => a + l.slots.length, 0);
 
   // lot_ids 要和查出来的批次一模一样
   const ids = new Set(r.lot_ids.map((x) => x.trim().toUpperCase()));
-  const missing = exp.lots.map((l) => l.lotId).filter((x) => !ids.has(x));
+  const missing = lots.map((l) => l.lotId).filter((x) => !ids.has(x));
   const extra = [...ids].filter((x) => !byId.has(x));
   if (missing.length || extra.length)
     add(
-      `lot_ids 和 ${src} 查出的 ${exp.lots.length} 个批次对不上：${[missing.length ? `缺 ${missing.join("、")}` : "", extra.length ? `多 ${extra.join("、")}` : ""].filter(Boolean).join("；")}。lot_ids 应列出全部受影响批次；如果有批次其实不该算进来，说明查询的起止日期不对，用正确的 since / until 重新查一次 find_exposed_lots。`,
+      `lot_ids 和 ${src} 查出的 ${lots.length} 个批次对不上：${[missing.length ? `缺 ${missing.join("、")}` : "", extra.length ? `多 ${extra.join("、")}` : ""].filter(Boolean).join("；")}。lot_ids 应列出全部受影响批次；如果有批次其实不该算进来，说明查询的起止日期不对，用正确的 since / until 重新查一次 find_exposed_lots。` +
+        (extra.some((x) => asked.includes(x))
+          ? `注意 ${extra.filter((x) => asked.includes(x)).join("、")} 是用户问的批次，不要把它从 lot_ids 删掉：它不在上面的结果里，说明还没对它的可疑腔体查影响范围，补查一次 find_exposed_lots。`
+          : ""),
     );
+  // 用户问的批次，报告的问题描述里至少要提到
+  const head = `${r.title}\n${r.d2_problem}`.toUpperCase();
+  const ignored = asked.filter((x) => !head.includes(x));
+  if (ignored.length) add(`用户问的是 ${ignored.join("、")}，但报告标题和 D2 问题描述里都没有它。8D 要回答用户的问题；调查中发现的其他批次的问题，在总结里提一句、建议另开调查即可。`);
 
   // 在制批次都要在 D3 里有处置
   const d3All = r.d3_containment.join("\n").toUpperCase();
@@ -163,12 +195,23 @@ function checkLots(r: ReportDraft, calls: LedgerCall[]): ReviewIssue[] {
     ...r.d3_containment.map((x, i) => [`D3 第 ${i + 1} 条`, x] as [string, string]),
     ...r.evidence.map((x, i) => [`证据第 ${i + 1} 条`, x] as [string, string]).filter(([, x]) => /find_exposed_lots|影响范围|暴露|围堵|扣留/.test(x)),
   ];
-  const pairs = [
-    { lots: exp.totals.lots, wafers: exp.totals.wafers, what: "全部" },
-    { lots: wip.length, wafers: sum(wip), what: "在制" },
-    { lots: tested.length, wafers: sum(tested), what: "已测" },
-  ];
-  const facts = `${src} 的结果是共 ${exp.totals.lots} 批 ${exp.totals.wafers} 片，其中已测 ${tested.length} 批 ${sum(tested)} 片、在制 ${wip.length} 批 ${sum(wip)} 片`;
+  const tally = (ls: ExposedLot[]) => {
+    const w = ls.filter((l) => l.status === "在制");
+    const t = ls.filter((l) => l.status !== "在制");
+    return { all: ls, wip: w, tested: t };
+  };
+  const groups = [...exps.map((e) => tally(e.lots)), ...(exps.length > 1 ? [tally(lots)] : [])];
+  const pairs = groups.flatMap((g) => [
+    { lots: g.all.length, wafers: sum(g.all) },
+    { lots: g.wip.length, wafers: sum(g.wip) },
+    { lots: g.tested.length, wafers: sum(g.tested) },
+  ]);
+  const facts = exps
+    .map((e, i) => {
+      const g = groups[i];
+      return `find_exposed_lots（${label(e)}）的结果是共 ${g.all.length} 批 ${sum(g.all)} 片，其中已测 ${g.tested.length} 批 ${sum(g.tested)} 片、在制 ${g.wip.length} 批 ${sum(g.wip)} 片`;
+    })
+    .join("；");
   const Q = "已测|已过\\s*CP|CP\\s*完成|已完成\\s*CP|在制";
 
   for (const [where, text] of fields) {
@@ -196,7 +239,7 @@ function checkLots(r: ReportDraft, calls: LedgerCall[]): ReviewIssue[] {
       if (!q && !m[1]) continue;
       const n = +m[3];
       const phrase = text.slice(m.index!, m.index! + m[0].length).trim();
-      const want = /在制/.test(q) ? [wip.length] : q ? [tested.length] : [exp.totals.lots];
+      const want = groups.map((g) => (/在制/.test(q) ? g.wip : q ? g.tested : g.all).length);
       if (!want.includes(n)) add(`${where}「${phrase}」：${facts}，批数对不上。`);
       listAfter(m.index! + m[0].length, n, phrase);
     }
@@ -208,28 +251,32 @@ function checkLots(r: ReportDraft, calls: LedgerCall[]): ReviewIssue[] {
         if (!key) continue;
         const early = lotIdsIn(s)
           .map((id) => byId.get(id))
-          .filter((l): l is ExposedLot => !!l && mmdd(l.date) < key);
+          .filter((ls): ls is ExposedLot[] => !!ls && ls.every((l) => mmdd(l.date) < key))
+          .map((ls) => ls[0]);
         if (early.length)
           add(
-            `${where}写「${m[0]}」，但列出的 ${early.map((l) => `${l.lotId}（${l.date} 过站）`).join("、")} 在这个日期之前。要么这几批不该算进来，要么日期写错了；如果是 find_exposed_lots 的 since（${exp.since}）设早了，用正确的 since 重查后再对齐 lot_ids 和 D3。`,
+            `${where}写「${m[0]}」，但列出的 ${early.map((l) => `${l.lotId}（${l.date} 过站）`).join("、")} 在这个日期之前。要么这几批不该算进来，要么日期写错了；如果是 find_exposed_lots 的 since 设早了，用正确的 since 重查后再对齐 lot_ids 和 D3。`,
           );
       }
     }
 
     // 逐批：从批次号到下一个批次号（或句末）这一段里写的片号、过站日期
     for (const { id, seg } of lotSegments(text)) {
-      const l = byId.get(id);
-      if (!l) continue;
+      const ls = byId.get(id);
+      if (!ls) continue;
       for (const { slots: got, total } of slotListsIn(seg)) {
-        const want = new Set(l.slots);
-        const miss = l.slots.filter((x) => !got.includes(x));
-        const more = got.filter((x) => !want.has(x));
-        if (miss.length || more.length)
+        const same = (l: ExposedLot) => l.slots.length === got.length && l.slots.every((x) => got.includes(x));
+        if (!ls.some(same)) {
+          const l = ls[0];
+          const want = new Set(l.slots);
+          const miss = l.slots.filter((x) => !got.includes(x));
+          const more = got.filter((x) => !want.has(x));
           add(`${where} ${id} 的片号和 ${src} 不一致：${[miss.length ? `漏 ${slotText(miss)}` : "", more.length ? `多 ${slotText(more)}` : ""].filter(Boolean).join("，")}（应为 ${slotText(l.slots)}，共 ${l.slots.length} 片）。`);
+        }
         if (total !== null && total !== got.length) add(`${where} ${id} 列了 ${got.length} 个片号，却写「共 ${total} 片」。`);
       }
       const t = passDateIn(seg);
-      if (t && t.key !== mmdd(l.date)) add(`${where} ${id} 的日期写成「${t.raw}」，${src} 里它的过站日期是 ${l.date}。`);
+      if (t && !ls.some((l) => t.key === mmdd(l.date))) add(`${where} ${id} 的日期写成「${t.raw}」，${src} 里它的过站日期是 ${ls.map((l) => l.date).join(" / ")}。`);
     }
   }
   return out;

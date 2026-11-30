@@ -268,7 +268,7 @@ async function scratch(s: Session, lotId: string) {
   await s.tool("query_equipment_log", { tool_id: top.tool, chamber: top.chamber, start_date: "2026-09-20", end_date: "2026-10-20" });
   if (s.aborted) return;
   await s.say(
-    `9 月 28 日抛光垫寿命已到 92%，计划 10 月 7 日才换；9 月 30 日和 10 月 3 日两次保持环压力波动超阈值（±4.1%、±4.6%）；10 月 7 日换垫时发现 H2 膜片边缘磨损。这正是划伤的典型前兆。看看 CMP 后的缺陷量测。`,
+    `9 月 28 日抛光垫寿命已到 92%，计划 10 月 7 日才换；9 月 29 日和 10 月 3 日两次保持环压力波动超阈值（±4.1%、±4.6%）；10 月 7 日换垫时发现 H2 膜片边缘磨损。这正是划伤的典型前兆。看看 CMP 后的缺陷量测。`,
   );
   const met = (await s.tool("query_inline_metrology", { parameter: "CMP_DEFECT", tool_id: top.tool, start_date: "2026-09-15", end_date: "2026-10-07", split_date: "2026-09-29" })).data;
   if (s.aborted) return;
@@ -294,12 +294,15 @@ async function scratch(s: Session, lotId: string) {
     severity: "中",
     lot_ids: exp.lots.map((l: Json) => l.lotId),
     d2_problem: `${lotId} 良率 ${pct(sum.yield)}，Bin 6 失效率 ${pct(b6.rate, 2)}（基线的 ${b6.ratioToBaseline} 倍），${sc.length} 片呈弧形划伤，集中在 ${top.tool}/${top.chamber}。`,
-    d3_containment: [`窗口内仅 ${exp.lots.map((l: Json) => l.lotId).join("、")} 受影响，已完成 CP，划伤片按 Bin 6 正常剔除`, `10 月 7 日换垫后的批次缺陷数已恢复，无需扣留`],
-    d4_root_cause: `抛光垫寿命 92%~98% 期间沟槽堵塞，叠加保持环压力波动，硬质颗粒在晶圆表面拖出弧形划伤，切断存储节点接触，形成 Bin 6 阵列不可修复失效。`,
+    d3_containment: [
+      `2026-09-29 至 2026-10-07 窗口内共 ${exp.totals.lots} 批 ${exp.totals.wafers} 片受影响：${exp.lots.map((l: Json) => `${l.lotId}（${l.date} 过站，片号 ${l.slots.join("、")}）`).join("；")}。已完成 CP，划伤片按 Bin 6 正常剔除`,
+      `10 月 7 日换垫后的批次缺陷数已恢复，无需扣留`,
+    ],
+    d4_root_cause: `2026-09-29 起 ${top.chamber} 出现保持环压力波动，抛光垫寿命 92%~98% 期间沟槽堵塞，叠加压力波动，硬质颗粒在晶圆表面拖出弧形划伤，切断存储节点接触，形成 Bin 6 阵列不可修复失效；10 月 7 日换垫与膜片后恢复。`,
     evidence: [
       `晶圆图：${sc.length} 片划伤（analyze_wafer_maps）`,
       `共性分析：${top.tool}/${top.chamber} 坏片 ${top.badWafers}/${top.wafers}，p = ${sci(top.pValue)}（commonality_analysis）`,
-      `设备日志：抛光垫寿命 92%、两次保持环压力波动（query_equipment_log）`,
+      `设备日志：9 月 28 日抛光垫寿命 92%，9 月 29 日、10 月 3 日两次保持环压力波动（query_equipment_log）`,
       `量测：窗口内划伤类缺陷 ${bad.mean["划伤类"]} 个/片（query_inline_metrology）`,
       `历史案例：${cite(c)} 同一机理（search_fa_knowledge）`,
       ...(sopRule ? [`现行规范：${cite(sopRule)} 寿命硬上限仍为 100%，${c.docId} 提出的 90% 尚在评审（search_fa_knowledge）`] : []),
@@ -358,12 +361,15 @@ async function center(s: Session, lotId: string) {
     severity: "中",
     lot_ids: exp.lots.map((l: Json) => l.lotId),
     d2_problem: `${lotId} 良率 ${pct(sum.yield)}，Bin 4 失效率 ${pct(b4.rate, 2)}（基线的 ${b4.ratioToBaseline} 倍），${cc.length} 片中心团簇。`,
-    d3_containment: [`窗口内仅 ${exp.lots.map((l: Json) => l.lotId).join("、")} 受影响，已完成 CP`, `10 月 18 日换喷淋头后无新增风险批次`],
-    d4_root_cause: `喷淋头中心孔堵塞，晶圆中心 TiN 顶电极偏薄（${after.mean["中心"]} Å，LSL ${met.spec.lsl} Å），电容顶电极覆盖不足，单元漏电升高。`,
+    d3_containment: [
+      `2026-10-13 至 2026-10-18 窗口内共 ${exp.totals.lots} 批 ${exp.totals.wafers} 片受影响：${exp.lots.map((l: Json) => `${l.lotId}（${l.date} 过站，片号 ${l.slots.join("、")}）`).join("；")}。已完成 CP`,
+      `10 月 18 日换喷淋头后无新增风险批次`,
+    ],
+    d4_root_cause: `2026-10-13 起 ${top.chamber} 腔 TiCl4 流量偏差、喷淋头中心孔堵塞，晶圆中心 TiN 顶电极偏薄（${after.mean["中心"]} Å，LSL ${met.spec.lsl} Å），电容顶电极覆盖不足，单元漏电升高。`,
     evidence: [
       `晶圆图：${cc.length} 片中心团簇（analyze_wafer_maps）`,
       `共性分析：${top.tool}/${top.chamber} 坏片 ${top.badWafers}/${top.wafers}，p = ${sci(top.pValue)}（commonality_analysis）`,
-      `设备日志：两次 TiCl4 MFC 偏差，换喷淋头确认堵塞（query_equipment_log）`,
+      `设备日志：10 月 13 日、16 日两次 TiCl4 MFC 偏差，10 月 18 日换喷淋头确认堵塞（query_equipment_log）`,
       `量测：中心 TiN 厚度 ${after.mean["中心"]} Å（query_inline_metrology）`,
       `历史案例：${cite(c)} 同一机理（search_fa_knowledge）`,
       ...(sopRule ? [`现行规范：${cite(sopRule)} MFC 偏差只告警不停机，互锁尚在评审（search_fa_knowledge）`] : []),

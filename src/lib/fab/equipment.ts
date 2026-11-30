@@ -24,7 +24,7 @@ const SCRIPTED: EquipEvent[] = [
   { time: "2026-10-21 02:14", tool: "ETCH-07", chamber: "C", type: "告警", severity: "警告", title: "RF 反射功率偏高", detail: "偏置 RF 反射功率 4.8%（告警阈值 4%），自动匹配后恢复。" },
   { time: "2026-11-03 21:37", tool: "ETCH-07", chamber: "C", type: "告警", severity: "警告", title: "RF 反射功率偏高", detail: "偏置 RF 反射功率 5.1%（告警阈值 4%），自动匹配后恢复。" },
   { time: "2026-09-28 10:00", tool: "CMP-03", chamber: "H2", type: "告警", severity: "警告", title: "抛光垫寿命提醒", detail: "抛光垫寿命 92%，计划 10-07 更换。" },
-  { time: "2026-09-30 16:42", tool: "CMP-03", chamber: "H2", type: "告警", severity: "警告", title: "保持环压力波动", detail: "保持环压力波动 ±4.1%（阈值 ±3%），持续 6 分钟后回落。" },
+  { time: "2026-09-29 16:42", tool: "CMP-03", chamber: "H2", type: "告警", severity: "警告", title: "保持环压力波动", detail: "保持环压力波动 ±4.1%（阈值 ±3%），持续 6 分钟后回落。" },
   { time: "2026-10-03 04:18", tool: "CMP-03", chamber: "H2", type: "告警", severity: "警告", title: "保持环压力波动", detail: "保持环压力波动 ±4.6%（阈值 ±3%）。" },
   { time: "2026-10-07 09:00", tool: "CMP-03", chamber: "H2", type: "PM", severity: "信息", title: "更换抛光垫与 H2 膜片", detail: "抛光垫寿命 98% 到期更换；H2 膜片发现边缘磨损，一并更换。" },
   { time: "2026-10-13 11:26", tool: "DEP-11", chamber: "B", type: "告警", severity: "警告", title: "前驱体流量偏差", detail: "TiCl4 MFC 读数偏差 +6%（阈值 ±3%），喷淋头压差上升。" },

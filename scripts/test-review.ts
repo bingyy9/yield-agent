@@ -118,6 +118,9 @@ async function buildTests(): Promise<Test[]> {
     edit(etch.draft, (d) => d.d3_containment.unshift("已测 2 批（N3B417、N3B421）共 21 片，在制 5 批 46 片，合计受影响晶圆 67 片")),
     "pass",
   );
+  // 日志 160116：批次号后面先写了异常窗口「10-13 至 10-18」，后面才是「过站日 10-15」
+  const window412 = (pass: string) => edit(dep.draft, (d) => (d.d3_containment[0] = `受影响批次 N3B412（DEP-11 B 腔 2026-10-13 至 2026-10-18 窗口内 TiN 顶电极沉积过站，过站日 ${pass}）：扣留该批 13 片 slot 1、3、5、7、9、11、13、15、17、19、21、23、25 的 CP 判级`));
+  add(W, "批次号后先写异常窗口「A 至 B」，再写「过站日」", dep, window412("2026-10-15"), "pass");
   add(W, "过站日期写成「10/22」", etch, setD3(n425, "N3B425（10/22 过站）扣留，slot 1、4、7、10、13、16、19、22、25"), "pass");
   add(W, "设备日志时间写成「10-14 08:10」", etch, edit(etch.draft, (d) => d.evidence.push("10-14 08:10 更换聚焦环，13:40 有条件放行（query_equipment_log）")), "pass");
   add(W, "失效率写成小数 0.0779",etch, edit(etch.draft, (d) => (d.d2_problem = d.d2_problem.replace("7.79%", "0.0779"))), "pass");
@@ -197,6 +200,7 @@ async function buildTests(): Promise<Test[]> {
   add(E, "在制批数写错：在制 4 批", etch, edit(etch.draft, (d) => d.d3_containment.unshift("在制 4 批全部扣留")), "lots");
   add(E, "说 5 个在制批次却列了 4 个", etch, edit(etch.draft, (d) => d.d3_containment.unshift("扣留 5 个在制批次（N3B425、N3B428、N3B433、N3B436）")), "lots");
   add(E, "在制批 N3B442 在 D3 里没处置", etch, edit(etch.draft, (d) => (d.d3_containment = d.d3_containment.filter((x) => !x.includes("N3B442")))), "lots");
+  add(E, "先写异常窗口、「过站日」写错（10-16）", dep, window412("2026-10-16"), "lots");
   add(E, "过站日期写错：N3B425 写成 10 月 21 日", etch, setD3(n425, "N3B425（10 月 21 日过站）扣留，片号 1、4、7、10、13、16、19、22、25"), "lots");
   add(E, "「自 10 月 20 日起」却列了 10-17 过站的 N3B417", etch, edit(etch.draft, (d) => d.d3_containment.unshift("自 10 月 20 日起经过 C 腔的 N3B417、N3B425 全部扣留")), "lots");
   add(E, "用户问的 N3B436 在标题和 D2 里都没提", etch, etch.draft, "lots", ["N3B436 会不会受影响？"]);

@@ -152,7 +152,8 @@ const mmdd = (iso: string) => iso.slice(5, 10);
 const slotText = (xs: number[]) => xs.map((x) => `#${x}`).join("、");
 
 export function reviewReport(r: ReportDraft, ledger: Ledger): ReviewIssue[] {
-  const ok = ledger.calls.filter((c) => c.ok && c.name !== "publish_8d_report");
+  // 技能手册是写作规范、不是数据（里面的「7/13」「50 片」之类不是这次查到的），不能当数字来源
+  const ok = ledger.calls.filter((c) => c.ok && c.name !== "publish_8d_report" && c.name !== "load_skill");
   const asked = lotIdsIn(ledger.texts.at(-1) ?? ""); // 只看最近一次提问，追问时不拿上一轮的批次来要求
   // 引用和数字认整个对话里查到过的（上一轮读过的文档、拿到过的数据这一轮照样能用）；批次只认这一轮的查询，见 exposuresFor
   const issues = [...checkLots(r, ok, asked, currentTurn(ledger)), ...checkCites(r, ok), ...checkNumbers(r, ok, ledger.texts)];

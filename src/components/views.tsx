@@ -44,6 +44,8 @@ export function ToolViewBody({ view, onSelectWafer, selected }: { view: ToolView
       return <ReviewView issues={view.issues} attempt={view.attempt} max={view.max} />;
     case "report":
       return <ReportCard report={view.report} />;
+    case "skill":
+      return <SkillView view={view} />;
   }
 }
 
@@ -432,6 +434,56 @@ function DocumentView({ doc, query, focus, onClose }: { doc: KbDocument; query?:
         })}
       </div>
     </article>
+  );
+}
+
+// ---------- 技能手册 ----------
+
+/** 按「## 」切成章节，第一行「# 标题」不重复显示 */
+const skillSections = (body: string) =>
+  body
+    .split(/^## /m)
+    .slice(1)
+    .map((block) => {
+      const nl = block.indexOf("\n");
+      return { heading: block.slice(0, nl).trim(), text: block.slice(nl + 1).trim() };
+    });
+
+function SkillView({ view }: { view: Extract<ToolView, { kind: "skill" }> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-lg border border-line-soft bg-white px-4 py-3">
+      <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+        <span className="text-xs text-muted num">skills/{view.name}/SKILL.md</span>
+        <h4 className="text-sm font-semibold text-ink">{view.title}</h4>
+      </div>
+      <p className="mt-1 text-xs leading-relaxed text-ink-2">什么时候用：{view.description}</p>
+      {view.body === null ? (
+        <p className="mt-2 text-xs text-muted">这份手册在本次对话前面已经加载过，没有再发一遍全文。</p>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => setOpen(!open)}
+            aria-expanded={open}
+            className="mt-2 flex items-center gap-1.5 rounded px-1 py-0.5 text-xs text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-ink/40"
+          >
+            <Chevron open={open} />
+            手册全文（{view.body.length} 字，加载后才交给 Agent）
+          </button>
+          {open && (
+            <div className="mt-2 max-h-[28rem] space-y-3 overflow-y-auto border-l-2 border-line pl-3">
+              {skillSections(view.body).map((x) => (
+                <section key={x.heading}>
+                  <h5 className="text-xs font-semibold text-ink">{x.heading}</h5>
+                  <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-ink-2">{x.text}</p>
+                </section>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
 }
 

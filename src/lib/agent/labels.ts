@@ -10,4 +10,5 @@ export const TOOL_LABELS: Record<string, string> = {
   read_kb_document: "阅读知识库文档",
   find_exposed_lots: "评估受影响批次",
   publish_8d_report: "生成 8D 报告",
+  load_skill: "加载技能",
 };

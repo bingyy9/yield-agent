@@ -15,6 +15,7 @@ import { MetrologyParam, PARAM_META, queryMetrology } from "../fab/metrology";
 import { Lot, Wafer, allLots, getLot, testedLots } from "../fab/wafers";
 import { getDocument, listDocuments, searchKnowledge } from "../rag/search";
 import type { KbDocType } from "../rag/types";
+import { getSkill, listSkills } from "./skills";
 import { blocksPublish, lastRejectedIssues, type Ledger, MAX_REVIEW_ROUNDS, rejectionsSoFar, reviewReport } from "./review";
 import type { Report8D, ToolView } from "./types";
 
@@ -571,6 +572,31 @@ const report = {
   },
 };
 
+const loadSkill = {
+  name: "load_skill",
+  description:
+    "加载一份技能手册：某类任务的完整做法（步骤、判断规则、写法要求）。系统提示词里只列了每个技能什么时候用，开始这类任务前先加载，再按手册做。同一次对话里加载过的不用再加载，内容就在前面。",
+  schema: z.object({
+    name: z.enum(listSkills().map((s) => s.name) as [string, ...string[]]).describe("技能名，见系统提示词里的技能目录"),
+  }),
+  run({ name }: { name: string }, ctx?: ToolContext): ToolOutput {
+    const skill = getSkill(name)!;
+    // 这次对话前面已经把全文交给过模型，就不再发一遍，省 token
+    const loaded = ctx?.ledger().calls.some((c) => c.name === "load_skill" && c.ok && (c.output as { instructions?: string } | undefined)?.instructions && (c.input as { name?: string }).name === name);
+    if (loaded)
+      return {
+        forModel: { skill: name, title: skill.title, alreadyLoaded: true, hint: "这份技能在本次对话前面已经加载过，内容就在上文，直接照着做。" },
+        view: { kind: "skill", name, title: skill.title, description: skill.description, body: null },
+        summary: `「${skill.title}」前面已经加载过`,
+      };
+    return {
+      forModel: { skill: name, title: skill.title, instructions: skill.body, hint: "按这份手册的步骤推进。它会一直留在对话里，后面不用重复加载。" },
+      view: { kind: "skill", name, title: skill.title, description: skill.description, body: skill.body },
+      summary: `已加载「${skill.title}」（${skill.body.length} 字）`,
+    };
+  },
+};
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const TOOLS: { name: string; description: string; schema: z.ZodObject<any>; run: (input: any, ctx?: ToolContext) => ToolOutput | Promise<ToolOutput> }[] = [
   listLots,
@@ -583,6 +609,7 @@ const TOOLS: { name: string; description: string; schema: z.ZodObject<any>; run:
   readDocument,
   exposure,
   report,
+  loadSkill,
 ];
 
 export { TOOL_LABELS } from "./labels";

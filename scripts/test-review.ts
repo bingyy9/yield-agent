@@ -7,6 +7,7 @@
 // 3. 故意改错：漏批次、片号写错、数字编造、引用不存在的章节……，自检必须抓到
 // 4. 多轮对话：追问时只拿这一轮的查询核对，退回次数每轮重新数；批次有问题才退回，引用、数字对不上只提示照常发布
 // 5. 离线回放分流：各种问法（在制批、不存在的批次、只写数字、知识问题、两批一起问、追问、英文）都要走到对的分支，不能出现 undefined
+// 6. 技能：提示词里只有目录，正文按需加载；加载过的不重发；手册里的数字不算数据来源
 // 新问题暴露出自检误报或漏报时，先在这里补一条用例重现，再改 review.ts / numbers.ts，跑一遍确认没把别的用例改坏。
 
 // 回放里为了模仿打字效果到处 sleep，测试时让定时器立即触发（向量模型加载也会因此直接超时，退回关键词检索，结果是确定的）
@@ -15,6 +16,8 @@ const realSetTimeout = globalThis.setTimeout;
 
 import { runReplay } from "../src/lib/agent/replay";
 import { ledgerFromMessages, rejectionsSoFar, reviewReport, type LedgerCall, type ReportDraft } from "../src/lib/agent/review";
+import { SYSTEM_PROMPT } from "../src/lib/agent/prompt";
+import { listSkills } from "../src/lib/agent/skills";
 import { runTool } from "../src/lib/agent/tools";
 import type { ReviewIssue } from "../src/lib/agent/types";
 
@@ -338,6 +341,78 @@ async function buildChecks(): Promise<Check[]> {
       const r = await publish(draft, [...etch.calls, rejected, rejected]);
       if (!r.published) return "退满了还在退回";
       return r.review?.rounds === 2 && r.review.issues.some((x) => x.kind === "lots") ? null : "报告上没有附没改完的批次问题";
+    },
+  });
+
+  // 技能（skills/*/SKILL.md）：提示词里只有目录，正文要 load_skill 才给；加载过的不重发；手册里的数字不算数据来源
+  const S = "技能：按需加载";
+  c.push({
+    group: S,
+    name: "每份技能文件头完整，系统提示词里只有目录、没有正文",
+    run: async () => {
+      const skills = listSkills();
+      if (skills.length < 3) return `只读到 ${skills.length} 份技能`;
+      const missing = skills.filter((x) => !SYSTEM_PROMPT.includes(x.name) || !SYSTEM_PROMPT.includes(x.description)).map((x) => x.name);
+      // 每份手册取正文里第一行非标题的内容（最多 20 字），不应该出现在提示词里；正文很短的技能也要能查
+      const firstLine = (body: string) => body.split("\n").find((l) => l.trim() && !l.startsWith("#"))?.slice(0, 20) ?? body.slice(0, 20);
+      const leaked = skills.filter((x) => SYSTEM_PROMPT.includes(firstLine(x.body))).map((x) => x.name);
+      return [missing.length ? `提示词缺少目录：${missing.join("、")}` : "", leaked.length ? `正文混进了提示词：${leaked.join("、")}` : ""].filter(Boolean).join("；") || null;
+    },
+  });
+  c.push({
+    group: S,
+    name: "load_skill 返回全文；技能名写错 → 参数校验失败",
+    run: async () => {
+      const r = await runTool("load_skill", { name: "8d-report" });
+      if (!r.ok) return r.message;
+      if (!(r.output.forModel as { instructions?: string }).instructions?.includes("D3")) return "没有返回手册全文";
+      const bad = await runTool("load_skill", { name: "no-such-skill" });
+      return !bad.ok && bad.code === "INVALID_INPUT" ? null : "写错的技能名没有被拦下";
+    },
+  });
+  c.push({
+    group: S,
+    name: "同一次对话里第二次加载 → 不再发全文",
+    run: async () => {
+      const first = await call("load_skill", { name: "containment-scope" });
+      const again = await runTool("load_skill", { name: "containment-scope" }, { ledger: () => ({ calls: [first], texts: ["q"] }) });
+      if (!again.ok) return again.message;
+      const out = again.output.forModel as { alreadyLoaded?: boolean; instructions?: string };
+      return out.alreadyLoaded && !out.instructions ? null : "第二次加载又发了一遍全文";
+    },
+  });
+  c.push({
+    group: S,
+    name: "离线回放：开头加载调查手册，查影响范围、发 8D 之前各加载对应手册",
+    run: async () => {
+      const names: string[] = [];
+      await runReplay("N3B409 阵列不可修复的失效偏多，是不是 CMP 划伤？", 0, (e) => e.type === "tool_call" && names.push(e.name === "load_skill" ? `load_skill:${(e.input as { name: string }).name}` : e.name), new AbortController().signal);
+      const want = [
+        [0, "load_skill:yield-investigation"],
+        [names.indexOf("find_exposed_lots") - 1, "load_skill:containment-scope"],
+        [names.indexOf("publish_8d_report") - 1, "load_skill:8d-report"],
+      ] as const;
+      const bad = want.filter(([i, n]) => names[i] !== n).map(([, n]) => n);
+      return bad.length ? `位置不对：${bad.join("、")}（实际顺序 ${names.join(" → ")}）` : null;
+    },
+  });
+  c.push({
+    group: S,
+    name: "离线回放：正常批次只加载调查手册，不加载 8D 手册",
+    run: async () => {
+      const names: string[] = [];
+      await runReplay("N3B398 良率怎么样", 0, (e) => e.type === "tool_call" && e.name === "load_skill" && names.push((e.input as { name: string }).name), new AbortController().signal);
+      return names.join(",") === "yield-investigation" ? null : `加载了 ${names.join(",") || "（无）"}`;
+    },
+  });
+  c.push({
+    group: S,
+    name: "手册里的数字不算来源：只在手册里出现的数字照样报出来",
+    run: async () => {
+      const fake: LedgerCall = { name: "load_skill", input: { name: "8d-report" }, ok: true, output: { skill: "8d-report", instructions: "放行前至少抽检 987.6 片" } };
+      const draft = edit(etch.draft, (d) => (d.d2_problem += "按规范应抽检 987.6 片。"));
+      const issues = reviewReport(draft, { calls: [...etch.calls, fake], texts: [etch.prompt] });
+      return issues.some((x) => x.kind === "number" && x.text.includes("987.6")) ? null : "手册里的 987.6 被当成了数据来源";
     },
   });
 

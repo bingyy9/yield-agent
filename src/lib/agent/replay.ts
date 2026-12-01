@@ -108,8 +108,18 @@ function askedNote(s: Session, lotId: string, exp: Json) {
     .join("");
 }
 
-/** 发布 8D。被发布前自检退回时如实说出来（回放是固定脚本，不会像模型那样改稿重发），返回 null */
+/**
+ * 加载技能手册。回放的剧本本来就是照着手册写的，这一步不改变后面怎么查，
+ * 但能在界面上演示在线模式里模型什么时候、读了哪份手册（skills/ 目录，见 skills.ts）
+ */
+async function skill(s: Session, name: string) {
+  await s.tool("load_skill", { name });
+}
+
+/** 发布 8D：先加载 8D 写法手册。被发布前自检退回时如实说出来（回放是固定脚本，不会像模型那样改稿重发），返回 null */
 async function publish(s: Session, input: Record<string, unknown>): Promise<Json | null> {
+  await skill(s, "8d-report");
+  if (s.aborted) return null;
   const { data } = await s.tool("publish_8d_report", input);
   if (s.aborted) return null;
   if (data.published === false) {
@@ -218,6 +228,8 @@ async function edgeRing(s: Session, lotId: string) {
       : `这次的季化不足和漏检，正是绕过了当时定下的这两条。`) + `最后评估影响范围：${md(pmDate)} 以来这个腔体还处理过哪些批次。`,
   );
 
+  await skill(s, "containment-scope");
+  if (s.aborted) return;
   const exp = (await s.tool("find_exposed_lots", { tool_id: top.tool, chamber: top.chamber, since: pmDate })).data;
   if (s.aborted) return;
   const tested = exp.lots.filter((l: Json) => l.status === "CP 完成");
@@ -314,6 +326,8 @@ async function scratch(s: Session, lotId: string) {
       ? `原因找到了：${cite(sopRule)} 现行硬上限仍是 100%，90% 只是预警，${c.docId} 的下调提议还在评审，没有生效。所以这次不是有人违规，是上次的教训没落地。`
       : `上次的改进提议看起来没有落地。`) + `确认影响范围，窗口是 9 月 29 日到 10 月 7 日换垫为止。`,
   );
+  await skill(s, "containment-scope");
+  if (s.aborted) return;
   const exp = (await s.tool("find_exposed_lots", { tool_id: top.tool, chamber: top.chamber, since: "2026-09-29", until: "2026-10-07" })).data;
   if (s.aborted) return;
   const note = askedNote(s, lotId, exp);
@@ -382,6 +396,8 @@ async function center(s: Session, lotId: string) {
       ? `${cite(sopRule)}：偏差超过 ±3% 只告警、不自动停机，${c.docId} 提出的 MFC 互锁还在评审。规范本身就允许腔体带着告警继续生产。`
       : `看起来 MFC 偏差只告警不停机。`) + `确认影响范围，窗口到 10 月 18 日换喷淋头为止。`,
   );
+  await skill(s, "containment-scope");
+  if (s.aborted) return;
   const exp = (await s.tool("find_exposed_lots", { tool_id: top.tool, chamber: top.chamber, since: "2026-10-13", until: "2026-10-18" })).data;
   if (s.aborted) return;
   const note = askedNote(s, lotId, exp);
@@ -466,6 +482,9 @@ export async function runReplay(prompt: string, turn: number, emit: Emit, signal
   }
   if (others.length) await s.say(`离线回放一次只走一条调查路径，先查 ${lotId}；${others.join("、")} 可以再单独问一次。`);
   try {
+    await s.say("这是一次良率异常调查，先加载「良率异常调查」技能，按里面的证据链一步步缩小范围。");
+    await skill(s, "yield-investigation");
+    if (s.aborted) return;
     if (lotId === "N3B409") await scratch(s, lotId);
     else if (lotId === "N3B412") await center(s, lotId);
     else if (lotId === "N3B417" || lotId === "N3B421") await edgeRing(s, lotId);

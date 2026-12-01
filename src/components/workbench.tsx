@@ -1013,6 +1013,7 @@ const ARG_LABELS: Record<string, string> = {
   focus_bin: "Bin",
   threshold: "阈值",
   tool_id: "设备",
+  name: "技能",
   chamber: "腔体",
   start_date: "起",
   end_date: "止",

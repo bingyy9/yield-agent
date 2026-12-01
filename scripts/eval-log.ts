@@ -102,7 +102,7 @@ interface Section {
 
 type CaseKey = keyof typeof HIDDEN_RULES;
 type Rule = { tool: string; chamber: string; from: string; to?: string };
-/** 离线回放走完整条调查路线用的工具调用次数，当作「理想路径」参考 */
+/** 离线回放走完整条调查路线用的工具调用次数（不算 load_skill），当作「理想路径」参考 */
 const REPLAY_CALLS: Record<CaseKey, number> = { etchEdge: 11, cmpScratch: 9, depCenter: 9 };
 
 interface ExposedLot {
@@ -237,7 +237,7 @@ async function evaluate(file: string): Promise<Result> {
   // 重跑每次成功的数据工具调用：拿到完整返回当数字池，顺便核对数据有没有变过
   const reruns = new Map<number, unknown>();
   for (const c of calls) {
-    if (!c.ok || c.name === "search_fa_knowledge" || c.name === "publish_8d_report") continue;
+    if (!c.ok || c.name === "search_fa_knowledge" || c.name === "publish_8d_report" || c.name === "load_skill") continue;
     const r = await runTool(c.name, c.input);
     if (!r.ok) {
       warnings.push(`#${c.n} ${c.name} 重跑失败：${r.message}（日志里是成功的，数据可能变过）`);
@@ -427,10 +427,10 @@ async function evaluate(file: string): Promise<Result> {
     for (const v of reruns.values()) pool.walk(v);
     for (const c of calls) {
       pool.addText(c.summary);
-      if (c.name !== "publish_8d_report") pool.walk(c.view);
+      if (c.name !== "publish_8d_report" && c.name !== "load_skill") pool.walk(c.view);
     }
-    // 模型实际看到的工具返回（和发布前自检用的是同一个账本）
-    for (const c of ledgerFromMessages(log.modelHistory ?? []).calls) if (c.name !== "publish_8d_report") pool.walk(c.output);
+    // 模型实际看到的工具返回（和发布前自检用的是同一个账本）；技能手册是写法规范不是数据，不算数字来源
+    for (const c of ledgerFromMessages(log.modelHistory ?? []).calls) if (c.name !== "publish_8d_report" && c.name !== "load_skill") pool.walk(c.output);
     for (const t of log.turns) pool.addText(t.prompt);
 
     // D5 / D7 是行动计划（目标值、阈值是新定的），不追究来源
@@ -622,10 +622,14 @@ async function evaluate(file: string): Promise<Result> {
     }
     if (noReportNeeded && lot && getLot(lot)?.yield != null && !calls.some((c) => c.name === "analyze_wafer_maps" && c.ok && str(c.input.lot_id) === lot))
       deduct(3, `没用 analyze_wafer_maps 看 ${lot} 的晶圆图就下了「正常」的结论`);
-    if (idealCalls && calls.length > 2 * idealCalls) deduct(2, `工具调用 ${calls.length} 次，超过离线回放（${idealCalls} 次）的两倍`);
+    // 加载技能是读手册、不是查数据，不算进调用次数（旧日志没有这一步，这样新旧日志能比）
+    const work = calls.filter((c) => c.name !== "load_skill");
+    if (idealCalls && work.length > 2 * idealCalls) deduct(2, `工具调用 ${work.length} 次，超过离线回放（${idealCalls} 次）的两倍`);
     if (!s.items.length) s.items.push({ ok: true, label: "没有报错、重复或偏题的调用", got: 0, max: 0 });
     s.score = Math.max(0, s.score!);
-    if (idealCalls) s.notes.push(`工具调用 ${calls.length} 次，离线回放的标准路线是 ${idealCalls} 次`);
+    if (idealCalls) s.notes.push(`工具调用 ${work.length} 次（不算加载技能），离线回放的标准路线是 ${idealCalls} 次`);
+    const skills = calls.filter((c) => c.name === "load_skill" && c.ok).map((c) => String(c.input.name));
+    s.notes.push(skills.length ? `加载了技能：${skills.join(" → ")}` : "没有加载技能（旧日志，或模型跳过了这一步）");
     if (rejected.length) s.notes.push(`发布前自检退回了 ${rejected.length} 次（不扣分）：${rejected.map((c) => `#${c.n} ${c.summary}`).join("；")}`);
     sections.push(s);
   }
@@ -680,7 +684,10 @@ function printCard(r: Result) {
   console.log(`提问      ${r.prompt}`);
   console.log(`标准答案  ${r.caseLabel}`);
   const pub = r.publishAt !== null ? `，第 ${r.publishAt.toFixed(1)} 秒发布报告` : "，没有发布报告";
-  console.log(`用时      ${r.seconds.toFixed(1)} 秒${pub}；工具调用 ${r.calls.length} 次${r.idealCalls ? `（回放 ${r.idealCalls} 次）` : ""}`);
+  const skillCalls = r.calls.filter((c) => c.name === "load_skill").length;
+  console.log(
+    `用时      ${r.seconds.toFixed(1)} 秒${pub}；工具调用 ${r.calls.length - skillCalls} 次${skillCalls ? `＋加载技能 ${skillCalls} 次` : ""}${r.idealCalls ? `（回放 ${r.idealCalls} 次）` : ""}`,
+  );
   if (r.cost) console.log(`花费      ${costText(r.cost)}${r.cost.incomplete ? dim("（有一轮中途停止或没记用量，只算「至少」）") : ""}`);
   console.log(bold(`\n总分  ${gradeColor(`${r.total} / 100  ${r.grade}`)}`));
 
@@ -716,7 +723,7 @@ function printTable(rs: Result[]) {
     r.live ? r.model : "离线回放",
     `${r.total} ${r.grade}`,
     ...r.sections.map((s) => (s.score === null ? "-" : `${fmt(s.score)}/${s.max}`)),
-    String(r.calls.length),
+    String(r.calls.filter((c) => c.name !== "load_skill").length),
     `${r.seconds.toFixed(0)}s`,
     !r.cost ? "-" : r.cost.cny === null ? `${Math.round(r.cost.tokens / 1000)}k tok` : yuan(r.cost.cny),
   ]);

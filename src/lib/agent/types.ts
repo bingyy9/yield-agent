@@ -90,6 +90,8 @@ export type ToolView =
       lots: { lotId: string; status: string; currentStep: string; date: string; slots: number[]; affectedYield: number | null }[];
     }
   | { kind: "review"; issues: ReviewIssue[]; attempt: number; max: number }
+  /** 加载的技能手册；body 为 null 表示这次对话前面已经加载过，没有再发全文 */
+  | { kind: "skill"; name: string; title: string; description: string; body: string | null }
   | { kind: "report"; report: Report8D };
 
 export type AgentEvent =

@@ -5,7 +5,7 @@ import path from "node:path";
 import { chunkText } from "./corpus";
 import { EMBED_MODEL, embedQuery } from "./embed";
 import { tokenize } from "./tokenize";
-import type { KbDocType, KbDocument, KbHit, KbIndex } from "./types";
+import type { KbDocType, KbDocument, KbHit, KbIndex, Relevance } from "./types";
 
 const BM25_K1 = 1.2; // 词频饱和速度：同一个词出现第 2、3 次时加分越来越少
 const BM25_B = 0.75; // 长度惩罚：长段落天然词多，要压一压
@@ -14,6 +14,15 @@ const CANDIDATES = 50; // 每路只取前 50 名参与融合
 // 元数据加分：8D 案例的空间模式 / Bin 和查询条件一致时，各加「半个第一名」
 const META_BOOST = 0.5 / (RRF_K + 1);
 const EMBED_TIMEOUT_MS = 30_000;
+// 「有没有可靠命中」的门槛，两条满足一条就算知识库里有相关内容（标定见 npm run kb:eval 的拒答部分）：
+// ① 关键词覆盖：查询里的词（按 IDF 加权，越稀有的词越重）有多少出现在这一段里。专业术语、编号对得上时很准
+// ② 语义相似度：口语、换说法的查询关键词对不上，靠向量兜底。领域内的无关查询相似度也有 0.55~0.6，所以门槛不能太低
+// 只看前 RELEVANCE_TOP 条：模型实际看到的就是这几条。
+// 向量模型不可用时不做判断、不拦：只看覆盖率分不开两类（kb:eval 里 Agent 原话低到 0.36，没答案的「探针卡」有 0.37），
+// 硬拦会把正常检索也拒掉（降级时 test:review 就是这么挂的），所以照常返回，让模型自己核对机理
+export const MIN_COVERAGE = 0.45;
+export const MIN_SIMILARITY = 0.62;
+const RELEVANCE_TOP = 5;
 
 interface Bm25Index {
   tf: Map<string, number>[]; // 每块里每个词出现几次
@@ -47,6 +56,8 @@ function load() {
   return cache;
 }
 
+const idf = (n: number, df: number) => Math.log(1 + (n - df + 0.5) / (df + 0.5));
+
 // BM25：查询里每个词，按「这块里出现得多不多 × 这个词稀不稀有」打分再相加
 function bm25Scores(query: string, { tf, len, avgLen, df }: Bm25Index) {
   const n = tf.length;
@@ -56,11 +67,18 @@ function bm25Scores(query: string, { tf, len, avgLen, df }: Bm25Index) {
     for (const t of terms) {
       const f = m.get(t);
       if (!f) continue;
-      const idf = Math.log(1 + (n - df.get(t)! + 0.5) / (df.get(t)! + 0.5));
-      s += idf * ((f * (BM25_K1 + 1)) / (f + BM25_K1 * (1 - BM25_B + (BM25_B * len[i]) / avgLen)));
+      s += idf(n, df.get(t)!) * ((f * (BM25_K1 + 1)) / (f + BM25_K1 * (1 - BM25_B + (BM25_B * len[i]) / avgLen)));
     }
     return s;
   });
+}
+
+// 关键词覆盖率：查询词的 IDF 总量里，这一段命中了多少。知识库里一次都没出现过的词 IDF 最大，
+// 所以「EUV 掩模 缺陷」这种只有「缺陷」对得上的查询，覆盖率很低
+function coverage(terms: string[], m: Map<string, number>, { tf, df }: Bm25Index) {
+  const w = terms.map((t) => idf(tf.length, df.get(t) ?? 0));
+  const total = w.reduce((a, b) => a + b, 0);
+  return total ? terms.reduce((a, t, k) => a + (m.has(t) ? w[k] : 0), 0) / total : 0;
 }
 
 // 向量检索：查询向量和每一块的向量做点积（都已归一化，点积 = 余弦相似度）。120 块、512 维，暴力算一遍不到 1 毫秒
@@ -99,6 +117,7 @@ export async function searchKnowledge({ query, pattern, bin, docType, topK = 5, 
   const { index, bm25 } = load();
   const meta = new Map(index.docs.map((d) => [d.id, d]));
 
+  const terms = [...new Set(tokenize(query))];
   const bmRank = only === "vector" ? new Map<number, number>() : ranks(bm25Scores(query, bm25), 0);
   let sims: number[] | null = null;
   let warning: string | null = null;
@@ -148,11 +167,25 @@ export async function searchKnowledge({ query, pattern, bin, docType, topK = 5, 
       bm25Rank: f.br,
       vectorRank: f.vr,
       similarity: sims ? +sims[f.i].toFixed(3) : null,
+      coverage: +coverage(terms, bm25.tf[f.i], bm25).toFixed(2),
       score: +f.score.toFixed(4),
     });
     if (hits.length >= topK) break;
   }
-  return { mode: !sims ? ("keyword" as const) : only === "vector" ? ("vector" as const) : ("hybrid" as const), warning, hits };
+  // 判断这次检索到底有没有找到东西：RRF 只管排序，再不相关也会凑满 topK 条，所以要单独看绝对分数
+  const top = hits.slice(0, RELEVANCE_TOP);
+  const best = {
+    coverage: +Math.max(0, ...top.map((h) => h.coverage)).toFixed(2),
+    similarity: sims && top.length ? Math.max(...top.map((h) => h.similarity!)) : null,
+  };
+  const relevance: Relevance = {
+    ...best,
+    judged: !!sims,
+    reliable: !sims || best.coverage >= MIN_COVERAGE || best.similarity! >= MIN_SIMILARITY,
+    minCoverage: MIN_COVERAGE,
+    minSimilarity: sims ? MIN_SIMILARITY : null,
+  };
+  return { mode: !sims ? ("keyword" as const) : only === "vector" ? ("vector" as const) : ("hybrid" as const), warning, hits, relevance };
 }
 
 // 按 id 取整篇文档（把同一章节的块拼回去）

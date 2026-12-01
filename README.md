@@ -85,12 +85,12 @@ USD_CNY=7.1                # 可选，美元汇率，只影响 Claude
 
 - `src/lib/fab/`：模拟 fab，包括晶圆与 Bin 生成、设备与事件、量测、统计分析
 - `data/kb/`：知识库源文档（20 篇 Markdown：8D 案例、SOP、设备手册、失效机理）；`data/kb-index.json` 是构建好的检索索引
-- `src/lib/rag/`：知识库检索，BM25 关键词 + 本地向量模型 `bge-small-zh-v1.5` 混合检索，用 RRF 融合（不需要向量数据库，也不需要 API Key）
+- `src/lib/rag/`：知识库检索，BM25 关键词 + 本地向量模型 `bge-small-zh-v1.5` 混合检索，用 RRF 融合（不需要向量数据库，也不需要 API Key）。排完序再看关键词覆盖率和语义相似度够不够，都不够就如实返回「知识库里没有可靠的先例」，不拿不相关的文档凑数（学习指南 5.14 节）
 - `src/lib/agent/`：工具定义（zod 校验）、在线循环（`live.ts` 接 Claude，`compat.ts` 接国产模型）、离线回放
 - `src/app/api/agent/route.ts`：以 NDJSON 流式输出 Agent 事件
 - `src/components/`：工作台界面、晶圆图、图表
 - `scripts/try-tool.ts`：在命令行直接调用某个工具，看它返回给模型的数据，例如 `npx tsx scripts/try-tool.ts get_lot_summary '{"lot_id":"N3B417"}'`
-- 知识库命令：`npm run kb:build` 改完文档后重建索引；`npm run kb:check` 检查索引是否最新并预下载向量模型；`npm run kb:eval` 对比关键词、向量、混合三种检索的命中率
+- 知识库命令：`npm run kb:build` 改完文档后重建索引；`npm run kb:check` 检查索引是否最新并预下载向量模型；`npm run kb:eval` 对比关键词、向量、混合三种检索的命中率，并用 40 道有答案 / 没答案的题标定拒答门槛
 - 日志评分：在页面上点「导出日志」，然后 `npm run eval:log <日志文件> [更多日志…]`，从根因、影响范围、数字溯源、知识库引用、调查效率五项打分（满分 100），多份日志会出对比表，可以用来比较不同模型。只读日志，不调模型，不花钱（规则见学习指南 4.11 节）
 - 花费统计：`npm run cost [日志文件]` 读服务器日志里的 `[usage]` 行，按天汇总次数、token 和金额，列出最贵的 5 次；`npm run eval:log` 的成绩单也多了一行「花费」（见学习指南 4.13 节）
 - 发布前自检：`publish_8d_report` 发布前先核对批次（和 `find_exposed_lots` 一致，含批数、片数、片号、过站日期）、知识库引用（章节存在且检索过）、数字（工具返回过）。只有批次有问题才退回给模型改，最多退回 2 次，同一条问题改了还原样出现就不再退第二次，没改完的附在报告上请人工核对；引用、数字对不上只在报告末尾标「待人工核对」，不退回，免得解析写法、四舍五入之类的误报逼模型改对的地方（`src/lib/agent/review.ts`，见学习指南 4.12 节）

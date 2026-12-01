@@ -1,7 +1,7 @@
 import type { CommonalityRow, PatternKind } from "../fab/analysis";
 import type { BinId } from "../fab/core";
 import type { EquipEvent } from "../fab/equipment";
-import type { KbDocument, KbHit } from "../rag/types";
+import type { KbDocument, KbHit, Relevance } from "../rag/types";
 import type { MetrologyParam, MetrologyPoint } from "../fab/metrology";
 
 export interface LotRow {
@@ -70,7 +70,17 @@ export type ToolView =
       splitDate: string | null;
       points: MetrologyPoint[];
     }
-  | { kind: "knowledge"; query: string; mode: "hybrid" | "keyword" | "vector"; hits: KbHit[] }
+  | {
+      kind: "knowledge";
+      query: string;
+      mode: "hybrid" | "keyword" | "vector";
+      /** 给模型看的命中；没有可靠命中时为空 */
+      hits: KbHit[];
+      /** 有没有可靠命中（旧日志里没有这一项，当作有） */
+      relevance?: Relevance;
+      /** 没有可靠命中时，排在前面但不够相关的几段，界面上折叠显示 */
+      weak?: KbHit[];
+    }
   | { kind: "document"; doc: KbDocument }
   | {
       kind: "exposure";

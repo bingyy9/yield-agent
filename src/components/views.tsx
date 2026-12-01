@@ -191,73 +191,124 @@ function Highlighted({ text, query }: { text: string; query: string }) {
 }
 
 function KnowledgeView({ view }: { view: Extract<ToolView, { kind: "knowledge" }> }) {
-  const [open, setOpen] = useState<string | null>(view.hits[0]?.chunkId ?? null);
   const [reading, setReading] = useState<KbHit | null>(null);
+  const [showWeak, setShowWeak] = useState(false);
+  const r = view.relevance;
+  const dialog = reading && <DocumentDialog docId={reading.docId} section={reading.section} query={view.query} onClose={() => setReading(null)} />;
+  // 没有可靠命中：如实说没有先例，最接近的几段折叠起来给人自己判断
+  if (r && !r.reliable) {
+    const weak = view.weak ?? [];
+    return (
+      <div>
+        <div className="rounded-lg border border-line bg-panel/60 px-3.5 py-3">
+          <p className="text-[13px] font-semibold text-ink">知识库里没有可靠的先例</p>
+          <p className="mt-1 text-xs leading-relaxed text-ink-2">
+            排在最前面的几段，关键词覆盖率最高 <span className="num">{r.coverage.toFixed(2)}</span>（门槛 <span className="num">{r.minCoverage}</span>）
+            {r.similarity != null && r.minSimilarity != null && (
+              <>
+                ，语义相似度最高 <span className="num">{r.similarity.toFixed(2)}</span>（门槛 <span className="num">{r.minSimilarity}</span>）
+              </>
+            )}
+            ，都不够相关。这些片段没有交给 Agent，免得它拿不相干的案例凑「历史先例」。
+          </p>
+        </div>
+        {weak.length > 0 && (
+          <>
+            <button
+              type="button"
+              onClick={() => setShowWeak(!showWeak)}
+              aria-expanded={showWeak}
+              className="mt-2 flex items-center gap-1.5 rounded px-1 py-0.5 text-xs text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-ink/40"
+            >
+              <Chevron open={showWeak} />
+              最接近的 {weak.length} 段（相关性不足，仅供参考）
+            </button>
+            {showWeak && (
+              <div className="mt-2 opacity-80">
+                <HitList hits={weak} query={view.query} mode={view.mode} weak onRead={setReading} />
+              </div>
+            )}
+          </>
+        )}
+        {dialog}
+      </div>
+    );
+  }
   if (!view.hits.length) return <p className="text-xs text-muted">知识库里没有找到和「{view.query}」相关的内容。</p>;
   return (
     <div>
       <p className="mb-2.5 text-xs text-muted">
         {view.mode === "hybrid"
           ? "关键词与语义混合检索，按融合分排序。右侧是这一段在两路检索里各排第几。"
-          : "向量模型不可用，本次只用了关键词检索。"}
+          : "向量模型不可用，本次只用了关键词检索，也没法判断这些片段是否真的相关（只看关键词覆盖率不准），请自己核对是不是同一机理。"}
         点一条展开原文，黄色是和查询重合的词。
       </p>
-      <div className="space-y-2">
-        {view.hits.map((h, i) => {
-          const isOpen = open === h.chunkId;
-          return (
-            <article key={h.chunkId} className={`rounded-lg border ${i === 0 ? "border-ink/25 bg-white" : "border-line-soft"}`}>
-              <button
-                type="button"
-                onClick={() => setOpen(isOpen ? null : h.chunkId)}
-                aria-expanded={isOpen}
-                className="flex w-full flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg px-3.5 py-2.5 text-left hover:bg-panel/60 focus-visible:outline-2 focus-visible:outline-ink/40"
-              >
-                <Chevron open={isOpen} />
-                <DocTypeChip type={h.type} />
-                <span className="text-xs text-muted num">{h.docId}</span>
-                <h4 className="min-w-0 flex-1 text-[13px] font-semibold text-ink">{h.title}</h4>
-                <span className="text-xs text-ink-2">§{h.section}</span>
-                <span className="flex gap-1.5">
-                  <RankTag label="关键词" rank={h.bm25Rank} />
-                  {view.mode !== "keyword" && <RankTag label="语义" rank={h.vectorRank} />}
-                </span>
-              </button>
-              {isOpen && (
-                <div className="border-t border-line-soft px-3.5 pb-3 pt-2">
-                  <p className="whitespace-pre-line text-xs leading-relaxed text-ink-2">
-                    <Highlighted text={h.text} query={view.query} />
-                  </p>
-                  <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-muted">
-                    {h.date && <span>{h.date}</span>}
-                    {h.pattern && (
-                      <span>
-                        {h.pattern}，Bin {h.bins?.join("、")}
-                      </span>
-                    )}
-                    {h.similarity != null && (
-                      <span>
-                        语义相似度 <span className="num">{h.similarity.toFixed(2)}</span>
-                      </span>
-                    )}
+      <HitList hits={view.hits} query={view.query} mode={view.mode} onRead={setReading} />
+      {dialog}
+    </div>
+  );
+}
+
+function HitList({ hits, query, mode, weak = false, onRead }: { hits: KbHit[]; query: string; mode: string; weak?: boolean; onRead: (h: KbHit) => void }) {
+  const [open, setOpen] = useState<string | null>(weak ? null : (hits[0]?.chunkId ?? null));
+  return (
+    <div className="space-y-2">
+      {hits.map((h, i) => {
+        const isOpen = open === h.chunkId;
+        return (
+          <article key={h.chunkId} className={`rounded-lg border ${i === 0 && !weak ? "border-ink/25 bg-white" : "border-line-soft"}`}>
+            <button
+              type="button"
+              onClick={() => setOpen(isOpen ? null : h.chunkId)}
+              aria-expanded={isOpen}
+              className="flex w-full flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg px-3.5 py-2.5 text-left hover:bg-panel/60 focus-visible:outline-2 focus-visible:outline-ink/40"
+            >
+              <Chevron open={isOpen} />
+              <DocTypeChip type={h.type} />
+              <span className="text-xs text-muted num">{h.docId}</span>
+              <h4 className="min-w-0 flex-1 text-[13px] font-semibold text-ink">{h.title}</h4>
+              <span className="text-xs text-ink-2">§{h.section}</span>
+              <span className="flex gap-1.5">
+                <RankTag label="关键词" rank={h.bm25Rank} />
+                {mode !== "keyword" && <RankTag label="语义" rank={h.vectorRank} />}
+              </span>
+            </button>
+            {isOpen && (
+              <div className="border-t border-line-soft px-3.5 pb-3 pt-2">
+                <p className="whitespace-pre-line text-xs leading-relaxed text-ink-2">
+                  <Highlighted text={h.text} query={query} />
+                </p>
+                <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-muted">
+                  {h.date && <span>{h.date}</span>}
+                  {h.pattern && (
                     <span>
-                      融合分 <span className="num">{h.score.toFixed(4)}</span>
+                      {h.pattern}，Bin {h.bins?.join("、")}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setReading(h)}
-                      className="ml-auto rounded-md border border-line px-2.5 py-1 text-xs font-medium text-ink hover:bg-panel focus-visible:outline-2 focus-visible:outline-ink/40"
-                    >
-                      查看全文
-                    </button>
-                  </div>
+                  )}
+                  {h.similarity != null && (
+                    <span>
+                      语义相似度 <span className="num">{h.similarity.toFixed(2)}</span>
+                    </span>
+                  )}
+                  <span>
+                    关键词覆盖 <span className="num">{h.coverage?.toFixed(2) ?? "—"}</span>
+                  </span>
+                  <span>
+                    融合分 <span className="num">{h.score.toFixed(4)}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRead(h)}
+                    className="ml-auto rounded-md border border-line px-2.5 py-1 text-xs font-medium text-ink hover:bg-panel focus-visible:outline-2 focus-visible:outline-ink/40"
+                  >
+                    查看全文
+                  </button>
                 </div>
-              )}
-            </article>
-          );
-        })}
-      </div>
-      {reading && <DocumentDialog docId={reading.docId} section={reading.section} query={view.query} onClose={() => setReading(null)} />}
+              </div>
+            )}
+          </article>
+        );
+      })}
     </div>
   );
 }

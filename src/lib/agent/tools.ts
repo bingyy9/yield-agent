@@ -368,11 +368,31 @@ const knowledge = {
     doc_type: z.enum(DOC_TYPES).optional().describe("只查某一类文档"),
   }),
   async run({ query, pattern, bin, doc_type }: { query: string; pattern?: string; bin?: number; doc_type?: KbDocType }): Promise<ToolOutput> {
-    const { mode, warning, hits } = await searchKnowledge({ query, pattern, bin, docType: doc_type });
+    const { mode, warning, hits, relevance } = await searchKnowledge({ query, pattern, bin, docType: doc_type });
+    const searchMode = mode === "hybrid" ? "关键词+语义混合检索" : "仅关键词检索";
+    // 检索不到时要承认：前几条都不够相关，就不把它们当命中交给模型，免得模型拿不相干的案例硬凑「历史先例」
+    if (!relevance.reliable) {
+      const best = `关键词覆盖率 ${relevance.coverage}（门槛 ${relevance.minCoverage}）` + (relevance.similarity !== null ? `，语义相似度 ${relevance.similarity.toFixed(2)}（门槛 ${relevance.minSimilarity}）` : "");
+      const nearest = [...new Map(hits.map((h) => [h.docId, { docId: h.docId, title: h.title }])).values()].slice(0, 3);
+      return {
+        forModel: {
+          query,
+          searchMode,
+          ...(warning ? { warning } : {}),
+          result: "知识库里没有可靠的先例",
+          relevance: `最相关的几段 ${best}，都没达到门槛`,
+          hits: [],
+          nearest,
+          hint: "这次没有检索到足够相关的内容。如果检索词是口语化的描述，换成文档里会用的专业术语（设备部件、工艺名、失效模式）再查一次；仍然没有，就在报告里如实写「知识库中没有相同机理的历史先例」，D5 / D7 按本次证据自己制定。nearest 只是最接近的文档标题，不代表相关，没读过原文不要引用，也不要凭印象补充案例或规范条款。",
+        },
+        view: { kind: "knowledge", query, mode, hits: [], relevance, weak: hits.slice(0, 3) },
+        summary: `知识库里没有可靠的先例（覆盖率 ${relevance.coverage}${relevance.similarity !== null ? `、相似度 ${relevance.similarity.toFixed(2)}` : ""}，都低于门槛）`,
+      };
+    }
     return {
       forModel: {
         query,
-        searchMode: mode === "hybrid" ? "关键词+语义混合检索" : "仅关键词检索",
+        searchMode,
         ...(warning ? { warning } : {}),
         hits: hits.map((h) => ({
           cite: `[${h.docId} §${h.section}]`,
@@ -382,10 +402,12 @@ const knowledge = {
           ...(h.pattern ? { pattern: h.pattern, bins: h.bins } : {}),
           text: h.text,
         })),
-        hint: "引用知识库内容时照抄每段的 cite 注明出处，格式 [文档编号 §章节]。片段不够时用 read_kb_document 读全文。",
+        hint:
+          "引用知识库内容时照抄每段的 cite 注明出处，格式 [文档编号 §章节]。片段不够时用 read_kb_document 读全文。" +
+          (relevance.judged ? "" : "这次向量模型不可用，没法判断这些片段是否真的相关：先看原文讲的是不是同一机理，不是就当作没有历史先例，不要拿来凑数。"),
       },
-      view: { kind: "knowledge", query, mode, hits },
-      summary: hits.length ? `${hits.length} 段相关原文，最相关 ${hits[0].docId} §${hits[0].section}` : "知识库里没有找到相关内容",
+      view: { kind: "knowledge", query, mode, hits, relevance },
+      summary: `${hits.length} 段相关原文，最相关 ${hits[0].docId} §${hits[0].section}`,
     };
   },
 };

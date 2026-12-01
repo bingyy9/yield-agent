@@ -50,5 +50,17 @@ export interface KbHit {
   bm25Rank: number | null; // 关键词检索里排第几（没命中为 null）
   vectorRank: number | null; // 向量检索里排第几
   similarity: number | null; // 与查询的余弦相似度
+  coverage: number; // 关键词覆盖率：查询词（按 IDF 加权）有多少出现在这一段里，0~1
   score: number; // RRF 融合后的分数
+}
+
+// 这次检索有没有可靠命中：前几条里最好的覆盖率 / 相似度，和门槛比
+export interface Relevance {
+  /** 有没有做相关性判断：向量模型不可用时不判断（只看覆盖率不准），reliable 一律为 true */
+  judged: boolean;
+  reliable: boolean;
+  coverage: number;
+  similarity: number | null; // 向量模型不可用时为 null
+  minCoverage: number;
+  minSimilarity: number | null;
 }

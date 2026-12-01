@@ -473,7 +473,7 @@ function ReviewView({ issues, attempt, max }: { issues: ReviewIssue[]; attempt: 
     <div className="rounded-lg border border-amber/60 bg-amber-soft/40 px-3.5 py-3">
       <p className="text-[13px] font-semibold text-ink">报告没有发布，退回给模型修改</p>
       <p className="mt-0.5 mb-3 text-xs leading-relaxed text-ink-2">
-        自动核对了报告里的批次、知识库引用和数字，下面这些和工具实际返回的数据对不上。这是第 <span className="num">{attempt}</span> 次退回，最多退回 <span className="num">{max}</span> 次。
+        自动核对了报告里的批次和知识库引用，下面这些和工具实际返回的数据对不上。这是第 <span className="num">{attempt}</span> 次退回，最多退回 <span className="num">{max}</span> 次。
       </p>
       <IssueGroups issues={issues} />
     </div>
@@ -488,9 +488,19 @@ const SEVERITY: Record<Report8D["severity"], { bg: string; fg: string; label: st
   低: { bg: "#e6ebee", fg: "#52606d", label: "严重度 低" },
 };
 
+/** 自检结果分两类：批次、引用没改完的（会退回，退满了还没改好）；数字对不上的（只提示，不退回） */
+function splitReview(v: NonNullable<Report8D["review"]>) {
+  return { unresolved: v.issues.filter((x) => x.kind !== "number"), numbers: v.issues.filter((x) => x.kind === "number") };
+}
+
 function reviewText(v: NonNullable<Report8D["review"]>) {
-  if (v.issues.length) return `退回 ${v.rounds} 次后仍有 ${v.issues.length} 处未改完，请人工核对`;
-  return v.rounds ? `通过（退回修改 ${v.rounds} 次）` : "通过";
+  const { unresolved, numbers } = splitReview(v);
+  const head = unresolved.length
+    ? `退回 ${v.rounds} 次后仍有 ${unresolved.length} 处未改完，请人工核对`
+    : v.rounds
+      ? `通过（退回修改 ${v.rounds} 次）`
+      : "通过";
+  return numbers.length ? `${head}；${numbers.length} 处数字待人工核对` : head;
 }
 
 export function reportMarkdown(r: Report8D) {
@@ -520,7 +530,17 @@ ${list(r.d5Corrective)}
 
 ## D7 预防再发
 ${list(r.d7Preventive)}
-${r.review?.issues.length ? `\n## 自检未通过的项（请人工核对）\n${list(r.review.issues.map((x) => x.text))}\n` : ""}`;
+${reviewMarkdown(r.review)}`;
+}
+
+function reviewMarkdown(v: Report8D["review"]) {
+  if (!v) return "";
+  const { unresolved, numbers } = splitReview(v);
+  const list = (xs: ReviewIssue[]) => xs.map((x) => `- ${x.text}`).join("\n");
+  return [
+    unresolved.length ? `\n## 自检未通过的项（请人工核对）\n${list(unresolved)}\n` : "",
+    numbers.length ? `\n## 数字待人工核对（自检只提示，不退回）\n${list(numbers)}\n` : "",
+  ].join("");
 }
 
 export function download(name: string, text: string, type = "text/markdown") {
@@ -569,7 +589,7 @@ export function ReportCard({ report: r }: { report: Report8D }) {
           </span>
           <span className="text-muted">草稿，待 FA 工程师复核</span>
           {r.review && (
-            <span className={r.review.issues.length ? "font-medium text-warn" : "text-muted"}>发布前自检{reviewText(r.review)}</span>
+            <span className={splitReview(r.review).unresolved.length ? "font-medium text-warn" : "text-muted"}>发布前自检{reviewText(r.review)}</span>
           )}
         </div>
         <h3 className="mt-2 text-lg leading-snug font-semibold text-balance text-ink">{r.title}</h3>
@@ -626,14 +646,33 @@ export function ReportCard({ report: r }: { report: Report8D }) {
         <Section code="D7" title="预防再发">
           <Bullets items={r.d7Preventive} />
         </Section>
-        {!!r.review?.issues.length && (
-          <section className="border-t border-line-soft py-3.5">
-            <h4 className="mb-2 text-[13px] font-semibold text-warn">自检没改完的问题，请人工核对</h4>
-            <IssueGroups issues={r.review.issues} />
-          </section>
-        )}
+        {r.review && <ReviewNotes review={r.review} />}
       </div>
     </article>
+  );
+}
+
+/** 报告末尾的自检结果：批次、引用没改完的问题；数字对不上的提示 */
+function ReviewNotes({ review }: { review: NonNullable<Report8D["review"]> }) {
+  const { unresolved, numbers } = splitReview(review);
+  return (
+    <>
+      {!!unresolved.length && (
+        <section className="border-t border-line-soft py-3.5">
+          <h4 className="mb-2 text-[13px] font-semibold text-warn">自检没改完的问题，请人工核对</h4>
+          <IssueGroups issues={unresolved} />
+        </section>
+      )}
+      {!!numbers.length && (
+        <section className="border-t border-line-soft py-3.5">
+          <h4 className="text-[13px] font-semibold text-ink">数字待人工核对</h4>
+          <p className="mt-0.5 mb-2 text-xs leading-relaxed text-muted">
+            这些数字在工具返回里没找到原值，可能是模型自己推算、四舍五入或换了写法。自检只提示、不退回，请对照证据看一眼。
+          </p>
+          <IssueGroups issues={numbers} />
+        </section>
+      )}
+    </>
   );
 }
 

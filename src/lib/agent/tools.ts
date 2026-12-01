@@ -15,7 +15,7 @@ import { MetrologyParam, PARAM_META, queryMetrology } from "../fab/metrology";
 import { Lot, Wafer, allLots, getLot, testedLots } from "../fab/wafers";
 import { getDocument, listDocuments, searchKnowledge } from "../rag/search";
 import type { KbDocType } from "../rag/types";
-import { type Ledger, MAX_REVIEW_ROUNDS, rejectionsSoFar, reviewReport } from "./review";
+import { blocksPublish, type Ledger, MAX_REVIEW_ROUNDS, rejectionsSoFar, reviewReport } from "./review";
 import type { Report8D, ToolView } from "./types";
 
 /** 工具运行时能拿到的上下文：本次对话的账本（调用过哪些工具、拿到了什么），发布前自检要用 */
@@ -487,22 +487,23 @@ const report = {
     d7_preventive: string[];
     confidence: number;
   }, ctx?: ToolContext): ToolOutput {
-    // 发布前自检：拿报告和本次工具实际返回过的东西对账，有问题就退回给模型改（见 review.ts）。
-    // 没有上下文（比如单独测试这个工具）时跳过自检。
+    // 发布前自检：拿报告和本次工具实际返回过的东西对账，批次、引用有问题就退回给模型改（见 review.ts）。
+    // 数字对不上只提示不退回：照常发布，标在报告上给人核对。没有上下文（比如单独测试这个工具）时跳过自检。
     const ledger = ctx?.ledger();
     const issues = ledger ? reviewReport(i, ledger) : [];
+    const blocking = issues.filter(blocksPublish);
     const rejections = ledger ? rejectionsSoFar(ledger) : 0;
-    if (issues.length && rejections < MAX_REVIEW_ROUNDS) {
+    if (blocking.length && rejections < MAX_REVIEW_ROUNDS) {
       const attempt = rejections + 1;
       return {
         forModel: {
           published: false,
-          issues: issues.map((x) => x.text),
+          issues: blocking.map((x) => x.text),
           instruction:
-            "发布前自动检查发现以上问题，报告没有发布。请逐条改正：抄错的改成工具返回的原值；自己推算的数写明怎么算的，或注明是推断；拿不准的删掉；批次对不上的先确认 find_exposed_lots 的查询条件。全部改完后重新调用 publish_8d_report。",
+            "发布前自动检查发现以上问题，报告没有发布。请逐条改正：批次对不上的先确认 find_exposed_lots 的查询条件，按它返回的批次、片号、过站日期改；引用的知识库章节要真实存在、并且这次读过。全部改完后重新调用 publish_8d_report。",
         },
-        view: { kind: "review", issues, attempt, max: MAX_REVIEW_ROUNDS },
-        summary: `发布前自检发现 ${issues.length} 处问题，已退回修改（第 ${attempt}/${MAX_REVIEW_ROUNDS} 次）`,
+        view: { kind: "review", issues: blocking, attempt, max: MAX_REVIEW_ROUNDS },
+        summary: `发布前自检发现 ${blocking.length} 处问题，已退回修改（第 ${attempt}/${MAX_REVIEW_ROUNDS} 次）`,
       };
     }
     const r: Report8D = {
@@ -520,13 +521,24 @@ const report = {
       confidence: i.confidence,
       review: ledger ? { rounds: rejections, issues } : undefined,
     };
-    // 退回次数用完还有问题：照常发布，把没改完的问题附在报告上给人看
-    const note = issues.length ? `，仍有 ${issues.length} 处自检问题未改完` : rejections ? `，自检退回 ${rejections} 次后通过` : "";
+    // 退回次数用完还有问题、或者只有数字提示：照常发布，附在报告上给人看
+    const notes = issues.length - blocking.length;
+    const note = [
+      blocking.length ? `，仍有 ${blocking.length} 处自检问题未改完` : rejections ? `，自检退回 ${rejections} 次后通过` : "",
+      notes ? `，${notes} 处数字待人工核对` : "",
+    ].join("");
     return {
       forModel: {
         published: true,
         reportId: r.id,
-        ...(ledger ? { selfCheck: issues.length ? { passed: false, unresolved: issues.map((x) => x.text) } : { passed: true, rounds: rejections } } : {}),
+        ...(ledger
+          ? {
+              selfCheck: {
+                ...(blocking.length ? { passed: false, unresolved: blocking.map((x) => x.text) } : { passed: true, rounds: rejections }),
+                ...(notes ? { numbersToVerify: issues.filter((x) => !blocksPublish(x)).map((x) => x.text) } : {}),
+              },
+            }
+          : {}),
       },
       view: { kind: "report", report: r },
       summary: `已生成 ${r.id}${note}`,

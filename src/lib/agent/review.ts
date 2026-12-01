@@ -1,6 +1,8 @@
 // 发布前自检：publish_8d_report 真正发布之前，拿报告和「本次对话里工具实际返回过的东西」对一遍账。
 // 查三件事：① 批次和 find_exposed_lots 对不上 ② 引用了知识库里不存在 / 没读过的章节 ③ 写了工具从没返回过的数字。
-// 发现问题不直接发布，而是把问题清单当作工具结果还给模型，让它改完再发（最多退回 MAX_REVIEW_ROUNDS 次）。
+// ①② 发现问题不直接发布，而是把问题清单当作工具结果还给模型，让它改完再发（最多退回 MAX_REVIEW_ROUNDS 次）。
+// ③ 只提示不退回：四舍五入、区间、换算这些写法很难判得准，误报时退回只会逼模型反复改对的数，所以照常发布，标在报告上给人看。
+// 批数、片数、片号、过站日期这些和批次有关的数字归 ① 管，照样退回。
 import { BASELINE_YIELD } from "../fab/core";
 import { getLot } from "../fab/wafers";
 import { getDocument } from "../rag/search";
@@ -85,6 +87,9 @@ export function ledgerFromMessages(messages: unknown[]): Ledger {
   }
   return { calls, texts };
 }
+
+/** 这类问题要不要退回给模型改。数字核对只提示不退回（见文件开头） */
+export const blocksPublish = (x: ReviewIssue) => x.kind !== "number";
 
 /** 这一轮里、上一次真正发布之后，已经被自检退回了几次。换了一轮提问重新从 0 数 */
 export function rejectionsSoFar(ledger: Ledger) {

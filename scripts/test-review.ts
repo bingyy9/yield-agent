@@ -5,7 +5,7 @@
 // 1. 先用离线回放跑出三个案例的标准答卷（工具调用 + 8D 草稿），当作「一个写对了的模型」
 // 2. 换写法：同样正确的内容换成各种说法（日期 / 片号 / 百分比格式、对照组查询、追问、两批一起问……），自检必须 0 问题
 // 3. 故意改错：漏批次、片号写错、数字编造、引用不存在的章节……，自检必须抓到
-// 4. 多轮对话：追问时只拿这一轮的查询核对，退回次数每轮重新数
+// 4. 多轮对话：追问时只拿这一轮的查询核对，退回次数每轮重新数；批次、引用有问题才退回，数字对不上只提示照常发布
 // 5. 离线回放分流：各种问法（在制批、不存在的批次、只写数字、知识问题、两批一起问、追问、英文）都要走到对的分支，不能出现 undefined
 // 新问题暴露出自检误报或漏报时，先在这里补一条用例重现，再改 review.ts / numbers.ts，跑一遍确认没把别的用例改坏。
 
@@ -222,7 +222,7 @@ async function buildTests(): Promise<Test[]> {
   return t;
 }
 
-// ---------- 5. 自检以外的环节：退回次数怎么数、离线回放怎么分流 ----------
+// ---------- 5. 自检以外的环节：退回次数怎么数、哪些问题会退回、离线回放怎么分流 ----------
 interface Check {
   group: string;
   name: string;
@@ -230,7 +230,7 @@ interface Check {
   run: () => Promise<string | null>;
 }
 
-function buildChecks(): Check[] {
+async function buildChecks(): Promise<Check[]> {
   const c: Check[] = [];
   const R = "退回次数（每轮重新数）";
   const twice = [
@@ -249,6 +249,49 @@ function buildChecks(): Check[] {
       const l = ledgerFromMessages([{ role: "user", content: "q1" }, call("a"), result("a"), call("b"), result("b"), { role: "user", content: "q2" }, call("c"), result("c")]);
       const turns = l.calls.map((x) => x.turn).join(",");
       return turns === "0,0,1" && l.texts.length === 2 ? null : `轮次应为 0,0,1，实际 ${turns}；texts ${l.texts.length} 条`;
+    },
+  });
+
+  // 真正调一次发布工具：批次、引用的问题会退回；数字对不上只提示，照常发布，问题附在报告上
+  const D = "发布工具：哪些问题会退回";
+  const etch = await replay("N3B421 良率为什么低");
+  const publish = async (draft: ReportDraft, calls = etch.calls) => {
+    const r = await runTool("publish_8d_report", draft, { ledger: () => ({ calls, texts: [etch.prompt] }) });
+    if (!r.ok) throw new Error(r.message);
+    const out = r.output.forModel as { published: boolean };
+    const view = r.output.view;
+    return { published: out.published, review: view?.kind === "report" ? view.report.review : undefined, rejectedWith: view?.kind === "review" ? view.issues : [] };
+  };
+  c.push({
+    group: D,
+    name: "只有数字对不上（失效率编成 8.25%）→ 照常发布，数字标在报告上",
+    run: async () => {
+      const r = await publish(edit(etch.draft, (d) => (d.d2_problem = d.d2_problem.replace("7.79%", "8.25%"))));
+      if (!r.published) return "被退回了，应照常发布";
+      return r.review?.issues.some((x) => x.kind === "number" && x.text.includes("8.25")) ? null : "报告上没有标出 8.25% 待核对";
+    },
+  });
+  c.push({
+    group: D,
+    name: "批次漏了 N3B442 → 退回，退回清单里没有数字提示",
+    run: async () => {
+      const draft = edit(etch.draft, (d) => {
+        d.lot_ids = d.lot_ids.filter((x) => x !== "N3B442");
+        d.d2_problem = d.d2_problem.replace("7.79%", "8.25%");
+      });
+      const r = await publish(draft);
+      if (r.published) return "应退回，却发布了";
+      return r.rejectedWith.every((x) => x.kind !== "number") ? null : "退回清单里混进了数字提示";
+    },
+  });
+  c.push({
+    group: D,
+    name: "批次问题退满 2 次还没改好 → 照常发布，没改完的附在报告上",
+    run: async () => {
+      const draft = edit(etch.draft, (d) => (d.lot_ids = d.lot_ids.filter((x) => x !== "N3B442")));
+      const r = await publish(draft, [...etch.calls, rejected, rejected]);
+      if (!r.published) return "退满了还在退回";
+      return r.review?.rounds === 2 && r.review.issues.some((x) => x.kind === "lots") ? null : "报告上没有附没改完的批次问题";
     },
   });
 
@@ -318,7 +361,7 @@ function buildChecks(): Check[] {
     console.log(`${ok ? "✓" : "✗"} ${x.name}${x.expect === "pass" ? "" : `（应报 ${x.expect}）`}`);
     if (!ok || x.expect !== "pass") for (const i of issues) console.log(`    [${i.kind}] ${i.text}`);
   }
-  for (const x of buildChecks()) {
+  for (const x of await buildChecks()) {
     total++;
     const why = await x.run();
     if (why) bad++;

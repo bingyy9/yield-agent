@@ -32,7 +32,8 @@ export interface Token {
 }
 
 const FULL_DATE = /(20\d{2})(?:[-/.]|\s*年\s*)(\d{1,2})(?:[-/.]|\s*月\s*)(\d{1,2})(?:\s*日)?/g;
-const SHORT_DATE = /(?<![\d.\-])(\d{1,2})\s*月\s*(\d{1,2})(?:\s*日)?|(?<![\w.\-/])(0[1-9]|1[0-2])[-/](\d{2})(?![\d.\-/])/g;
+// 10-14 两边可以挨着斜杠（「09-29/10-03」是两个日期）；10/14 两边不能再有斜杠（「slot 2/6/10/14」是片号）
+const SHORT_DATE = /(?<![\d.\-])(\d{1,2})\s*月\s*(\d{1,2})(?:\s*日)?|(?<![\w.\-])(0[1-9]|1[0-2])-(\d{2})(?![\d.\-])|(?<![\w.\-/])(0[1-9]|1[0-2])\/(\d{2})(?![\d.\-/])/g;
 const TIME = /(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])/g;
 const NUMBER = /(?<![\w.])(\d+(?:\.\d+)?)(?:\s*[×xX*]\s*10\s*\^?\s*([⁻−-]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[−-]?\d+)|[eE]([+−-]?\d+))?(\s*%)?/g;
 
@@ -54,7 +55,7 @@ export function tokenize(text: string): Token[] {
   const base = { value: 0, decimals: 0, sci: false, percent: false };
   take(FULL_DATE, (m) => ({ ...base, kind: "date", raw: m[0], index: m.index, key: mmdd(m[2], m[3]) }));
   take(SHORT_DATE, (m) => {
-    const [mo, d] = m[1] ? [m[1], m[2]] : [m[3], m[4]];
+    const [mo, d] = m[1] ? [m[1], m[2]] : m[3] ? [m[3], m[4]] : [m[5], m[6]];
     if (+mo < 1 || +mo > 12 || +d < 1 || +d > 31) return null;
     return { ...base, kind: "date", raw: m[0], index: m.index, key: mmdd(mo, d) };
   });
@@ -207,19 +208,49 @@ export function lotSegments(text: string): { id: string; seg: string }[] {
 
 /**
  * 一段里逐个列出的片号：「片号 1、4、7」「slot 3、6」「slot 2/6/10」「#3、#6」。写成范围（1~13）的不算。
- * 片号最多两位数：「片号 1、4，2026-10-22 过站」里的 2026 不能被当成下一个片号。
- * total 是紧跟在后面的「共 N 片」，没写就是 null。
+ * 片号最多两位数：「片号 1、4，2026-10-22 过站」里的 2026 不能被当成下一个片号；
+ * 后面跟着「片」的是片数：「slot 4,8,12，6 片」里的 6 不是片号。
+ * total 是紧跟在后面的「共 N 片」，没写就是 null；隔着右括号的不算（「…22）共 25 片」是几批的合计）。
+ * partial：前面写了「其中 / 包括」，只是挑几片来说，不是完整清单。
  */
-export function slotListsIn(seg: string): { slots: number[]; total: number | null }[] {
-  const out: { slots: number[]; total: number | null }[] = [];
-  for (const m of seg.matchAll(/(?:(?:片号|slot)\s*[:：为]?\s*#?|#)\s*\d{1,2}(?!\d)(?:\s*[,，、/]\s*#?\s*\d{1,2}(?!\d))+/gi)) {
+export function slotListsIn(seg: string): { slots: number[]; total: number | null; partial: boolean }[] {
+  const out: { slots: number[]; total: number | null; partial: boolean }[] = [];
+  for (const m of seg.matchAll(/(?:(?:片号|slot)\s*[:：为]?\s*#?|#)\s*\d{1,2}(?!\d)(?:\s*[,，、/]\s*#?\s*\d{1,2}(?!\d)(?!\s*片))+/gi)) {
     const end = m.index! + m[0].length;
     if (/^\s*[…~～\-至到]/.test(seg.slice(end, end + 3)) || /[…~～]/.test(m[0])) continue;
-    const slots = [...m[0].replace(/^(?:片号|slot)/i, "").matchAll(/\d+/g)].map((x) => +x[0]);
-    const total = seg.slice(end).match(/^[^。；;\n]{0,4}?(?:共\s*)?(\d+)\s*片/);
-    out.push({ slots, total: total ? +total[1] : null });
+    const slots = [...new Set([...m[0].replace(/^(?:片号|slot)/i, "").matchAll(/\d+/g)].map((x) => +x[0]))];
+    const total = seg.slice(end).match(/^[^。；;\n）)]{0,4}?(?:共\s*)?(\d+)\s*片/);
+    const partial = /(?:其中|包括|包含)[^，,；;。]{0,6}$/.test(seg.slice(0, m.index));
+    out.push({ slots, total: total ? +total[1] : null, partial });
   }
   return out;
+}
+
+/**
+ * 核对一段里每个片号列表。wants 是这一批可能的正确片号（同一批在两个腔体的结果里可能各有一份）。
+ * 和某一份完全一致算对；只写了其中几片，如果标了「其中 / 包括」或同一段里另有一份完整清单，也算对
+ * （「slot 2,6,10,14,18,22 共 6 片（其中 slot 2/10/14/18 已确认划伤）」）。
+ * 发布前自检和评分脚本共用。
+ */
+export function checkSlotLists(seg: string, wants: number[][]) {
+  const same = (a: number[], b: number[]) => a.length === b.length && b.every((x) => a.includes(x));
+  const within = (a: number[], b: number[]) => a.every((x) => b.includes(x));
+  const lists = slotListsIn(seg);
+  const hasFull = lists.some((l) => wants.some((w) => same(l.slots, w)));
+  return lists.map(({ slots, total, partial }) => {
+    const exact = wants.find((w) => same(slots, w));
+    const sub = wants.find((w) => within(slots, w));
+    const ok = !!exact || (!!sub && (partial || hasFull));
+    const want = exact ?? sub ?? wants[0];
+    return {
+      slots,
+      total,
+      ok,
+      want,
+      miss: ok ? [] : want.filter((x) => !slots.includes(x)),
+      more: slots.filter((x) => !want.includes(x)),
+    };
+  });
 }
 
 // ---------- 知识库引用 ----------

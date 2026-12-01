@@ -16,7 +16,7 @@ import path from "node:path";
 import { runTool } from "../src/lib/agent/tools";
 import { HIDDEN_RULES, findTool } from "../src/lib/fab/core";
 import { loadCorpus } from "../src/lib/rag/corpus";
-import { Pool, findCites, lotSegments, maskIds, passDateIn, sameSection, slotListsIn, tokenize, traceNumbers } from "../src/lib/agent/numbers";
+import { Pool, findCites, lotSegments, maskIds, passDateIn, sameSection, checkSlotLists, tokenize, traceNumbers } from "../src/lib/agent/numbers";
 import { ledgerFromMessages } from "../src/lib/agent/review";
 
 // ---------- 日志结构（只声明评分用到的字段） ----------
@@ -367,15 +367,12 @@ async function evaluate(file: string): Promise<Result> {
         const allowed = /在制/.test(q) ? [wip.length] : q ? [tested.length] : okPairs.map((p) => p[0]);
         checks.push({ ok: allowed.includes(+m[1]), what: `「${m[0].trim()}」` });
       }
-      // 逐批：片号、过站日期，切段和解析都和发布前自检用同一套（lotSegments / slotListsIn / passDateIn）
+      // 逐批：片号、过站日期，切段和解析都和发布前自检用同一套（lotSegments / checkSlotLists / passDateIn）
       for (const line of report?.d3_containment ?? []) {
         for (const { id, seg } of lotSegments(line)) {
           const l = truth.lots.find((x) => x.lotId === id);
           if (!l) continue;
-          for (const { slots } of slotListsIn(seg)) {
-            const want = new Set(l.slots);
-            const miss = l.slots.filter((x) => !slots.includes(x));
-            const extra = slots.filter((x) => !want.has(x));
+          for (const { miss, more: extra } of checkSlotLists(seg, [l.slots])) {
             const diff = [miss.length ? `漏 #${miss.join("、#")}` : "", extra.length ? `多 #${extra.join("、#")}` : ""].filter(Boolean).join("，");
             checks.push({ ok: !diff, what: `${id} 片号${diff ? `（${diff}）` : ""}` });
           }

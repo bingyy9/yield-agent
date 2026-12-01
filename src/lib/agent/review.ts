@@ -2,7 +2,7 @@
 // 查三件事：① 批次和 find_exposed_lots 对不上 ② 引用了知识库里不存在 / 没读过的章节 ③ 写了工具从没返回过的数字。
 // 发现问题不直接发布，而是把问题清单当作工具结果还给模型，让它改完再发（最多退回 MAX_REVIEW_ROUNDS 次）。
 import { getDocument } from "../rag/search";
-import { Pool, findCites, lotSegments, maskIds, passDateIn, sameSection, slotListsIn, sentences, tokenize, traceNumbers } from "./numbers";
+import { Pool, checkSlotLists, findCites, lotSegments, maskIds, passDateIn, sameSection, sentences, tokenize, traceNumbers } from "./numbers";
 import type { ReviewIssue } from "./types";
 
 /** 最多退回几次。到了上限还没改好就照常发布，没改完的问题附在报告上给人看，免得模型反复改个没完 */
@@ -264,15 +264,9 @@ function checkLots(r: ReportDraft, calls: LedgerCall[], asked: string[]): Review
     for (const { id, seg } of lotSegments(text)) {
       const ls = byId.get(id);
       if (!ls) continue;
-      for (const { slots: got, total } of slotListsIn(seg)) {
-        const same = (l: ExposedLot) => l.slots.length === got.length && l.slots.every((x) => got.includes(x));
-        if (!ls.some(same)) {
-          const l = ls[0];
-          const want = new Set(l.slots);
-          const miss = l.slots.filter((x) => !got.includes(x));
-          const more = got.filter((x) => !want.has(x));
-          add(`${where} ${id} 的片号和 ${src} 不一致：${[miss.length ? `漏 ${slotText(miss)}` : "", more.length ? `多 ${slotText(more)}` : ""].filter(Boolean).join("，")}（应为 ${slotText(l.slots)}，共 ${l.slots.length} 片）。`);
-        }
+      for (const { slots: got, total, ok, want, miss, more } of checkSlotLists(seg, ls.map((l) => l.slots))) {
+        if (!ok)
+          add(`${where} ${id} 的片号和 ${src} 不一致：${[miss.length ? `漏 ${slotText(miss)}` : "", more.length ? `多 ${slotText(more)}` : ""].filter(Boolean).join("，")}（应为 ${slotText(want)}，共 ${want.length} 片）。`);
         if (total !== null && total !== got.length) add(`${where} ${id} 列了 ${got.length} 个片号，却写「共 ${total} 片」。`);
       }
       const t = passDateIn(seg);

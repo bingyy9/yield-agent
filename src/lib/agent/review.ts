@@ -129,17 +129,23 @@ export function reviewReport(r: ReportDraft, ledger: Ledger): ReviewIssue[] {
 }
 
 // ① 批次：lot_ids、D3 / 证据里的批数、片数、片号、过站日期，都要和 find_exposed_lots 一致。
-// 每个设备腔体取最近一次查询；报告里点名了哪几个腔体就核对哪几个（一份报告可能同时处理两个腔体，lot_ids 是它们的并集）
+// 同一腔体查过好几次（换了 since / until，或者为了找对照组放宽日期）时，认 lot_ids 能完整覆盖的那次里批次最多的；
+// 一次都覆盖不了才认最近一次。不能死认最后一次：模型查完正确范围后再放宽日期看对照组，lot_ids 不该被逼着把对照组也算进来。
+// 报告里点名了哪几个腔体就核对哪几个（一份报告可能同时处理两个腔体，lot_ids 是它们的并集）
 function exposuresFor(r: ReportDraft, calls: LedgerCall[]): Exposure[] {
-  const latest = new Map<string, Exposure>();
+  const ids = new Set(r.lot_ids.map((x) => x.trim().toUpperCase()));
+  const byKey = new Map<string, Exposure[]>();
   for (const c of calls) {
     const e = c.name === "find_exposed_lots" ? (c.output as Exposure | undefined) : undefined;
     if (!e?.lots) continue;
     const key = `${e.tool} ${e.chamber}`.toUpperCase();
-    latest.delete(key); // 重新插入，让 Map 的顺序 = 最后一次查询的先后
-    latest.set(key, e);
+    const prev = byKey.get(key) ?? [];
+    byKey.delete(key); // 重新插入，让 Map 的顺序 = 最后一次查询的先后
+    byKey.set(key, [...prev, e]);
   }
-  const all = [...latest.values()];
+  const pick = (es: Exposure[]) =>
+    es.filter((e) => e.lots.every((l) => ids.has(l.lotId))).reduce<Exposure | null>((a, e) => (!a || e.lots.length >= a.lots.length ? e : a), null) ?? es.at(-1)!;
+  const all = [...byKey.values()].map(pick);
   if (all.length <= 1) return all;
   const text = [r.title, r.d2_problem, r.d4_root_cause, ...r.d3_containment].join("\n").toUpperCase();
   const esc = (s: string) => s.toUpperCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

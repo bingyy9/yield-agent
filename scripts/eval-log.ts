@@ -296,9 +296,14 @@ async function evaluate(file: string): Promise<Result> {
       const until = rule.to ? ` 至 ${rule.to}` : "";
       s.notes.push(`标准答案：${rule.tool} 腔体 ${rule.chamber}，${rule.from}${until}，${truth.totals.lots} 批 ${truth.totals.wafers} 片（在制 ${truth.totals.wipLots} 批 ${truth.totals.wipWafers} 片）`);
 
-      // 查过好几个腔体时，认最后一次查对腔体的那次；一次都没查对才看最后一次
+      // 查过好几个腔体时，认查对腔体的那几次；一次都没查对才看最后一次。
+      // 对的腔体查过好几次（比如放宽日期找对照组），和自检一样认 lot_ids 能完整覆盖的那次里批次最多的，都覆盖不了才认最后一次
       const exps = calls.filter((c) => c.name === "find_exposed_lots" && c.ok);
-      const exp = exps.filter((c) => str(c.input.tool_id) === rule.tool && str(c.input.chamber) === rule.chamber).at(-1) ?? exps.at(-1);
+      const right = exps.filter((c) => str(c.input.tool_id) === rule.tool && str(c.input.chamber) === rule.chamber);
+      const reportIds = new Set((report?.lot_ids ?? []).map((x) => x.toUpperCase()));
+      const lotsOf = (c: (typeof exps)[number]) => (reruns.get(c.n) as Exposure | undefined)?.lots ?? [];
+      const covered = right.filter((c) => lotsOf(c).every((l) => reportIds.has(l.lotId)));
+      const exp = covered.reduce<(typeof exps)[number] | undefined>((a, c) => (!a || lotsOf(c).length >= lotsOf(a).length ? c : a), undefined) ?? right.at(-1) ?? exps.at(-1);
       let agentIds: Set<string> | null = null;
       if (!exp) {
         s.items.push({ ok: false, label: "没有调用 find_exposed_lots 查影响范围", got: 0, max: 10 });

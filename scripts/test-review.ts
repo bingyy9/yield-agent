@@ -127,6 +127,10 @@ async function buildTests(): Promise<Test[]> {
   add(W, "倍数由同一句两个数算出（7.79 / 1.09）", etch, edit(etch.draft, (d) => d.evidence.push("Bin 7 失效率 7.79%，基线 1.09%，约为 7.1 倍")), "pass");
   add(W, "推算的数注明「推算」", etch, edit(etch.draft, (d) => d.evidence.push("按 13 片受影响推算，整批损失约 4.6 个百分点")), "pass");
   add(W, "引用写成「FA-2025-031 §D4」（整篇读过）", etch, edit(etch.draft, (d) => d.evidence.push("历史案例 FA-2025-031 §D4 根因分析 与本次机理一致")), "pass");
+  // 日志 162508：章节名后面的正文里有「/」，不能当成第二个章节（那次模型读过 SOP-ETCH-012 全文）
+  const etchSop = { ...etch, calls: [...etch.calls, await call("read_kb_document", { doc_id: "SOP-ETCH-012" })] };
+  add(W, "引用章节后的正文里有「/」", etchSop, edit(etch.draft, (d) => d.d7_preventive.push("落实 SOP-ETCH-012 §关键件更换附加要求：在 PM 工单系统中将聚焦环/静电卡盘更换设为强制卡点；按 SOP-ETCH-012 §放行与豁免规则 取消值班工程师/设备工程师的豁免权限")), "pass");
+  add(W, "一处引用两个章节「§A / §B」", etchSop, edit(etch.draft, (d) => d.evidence.push("[SOP-ETCH-012 §复机认证必检项 / §放行与豁免规则] 规定季化 50 片")), "pass");
   add(W, "lot_ids 写成小写 / 带空格", cmp, edit(cmp.draft, (d) => (d.lot_ids = [" n3b409 "])), "pass");
   add(
     W,
@@ -222,6 +226,7 @@ async function buildTests(): Promise<Test[]> {
   add(E, "p 值抄错 6.6×10⁻²²", etch, edit(etch.draft, (d) => (d.evidence[2] = d.evidence[2].replace("10⁻²⁴", "10⁻²²"))), "number");
   add(E, "引用不存在的文档 SOP-ETCH-099", etch, edit(etch.draft, (d) => d.evidence.push("[SOP-ETCH-099 §放行规则] 规定季化 50 片")), "cite");
   add(E, "引用不存在的章节 SOP-ETCH-012 §附录Z", etch, edit(etch.draft, (d) => d.evidence.push("[SOP-ETCH-012 §附录Z] 规定季化 50 片")), "cite");
+  add(E, "「§A / §B」里第二个章节不存在", etchSop, edit(etch.draft, (d) => d.evidence.push("[SOP-ETCH-012 §复机认证必检项 / §附录Z] 规定季化 50 片")), "cite");
   add(E, "引用没检索过的文档 FA-2024-118", etch, edit(etch.draft, (d) => d.evidence.push("[FA-2024-118 §D4 根因分析] 机理类似")), "cite");
   return t;
 }

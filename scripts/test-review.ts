@@ -5,7 +5,7 @@
 // 1. 先用离线回放跑出三个案例的标准答卷（工具调用 + 8D 草稿），当作「一个写对了的模型」
 // 2. 换写法：同样正确的内容换成各种说法（日期 / 片号 / 百分比格式、对照组查询、追问、两批一起问……），自检必须 0 问题
 // 3. 故意改错：漏批次、片号写错、数字编造、引用不存在的章节……，自检必须抓到
-// 4. 多轮对话：追问时只拿这一轮的查询核对，退回次数每轮重新数；批次、引用有问题才退回，数字对不上只提示照常发布
+// 4. 多轮对话：追问时只拿这一轮的查询核对，退回次数每轮重新数；批次有问题才退回，引用、数字对不上只提示照常发布
 // 5. 离线回放分流：各种问法（在制批、不存在的批次、只写数字、知识问题、两批一起问、追问、英文）都要走到对的分支，不能出现 undefined
 // 新问题暴露出自检误报或漏报时，先在这里补一条用例重现，再改 review.ts / numbers.ts，跑一遍确认没把别的用例改坏。
 
@@ -261,7 +261,7 @@ async function buildChecks(): Promise<Check[]> {
     },
   });
 
-  // 真正调一次发布工具：批次、引用的问题会退回；数字对不上只提示，照常发布，问题附在报告上
+  // 真正调一次发布工具：批次的问题会退回；引用、数字对不上只提示，照常发布，问题附在报告上
   const D = "发布工具：哪些问题会退回";
   const etch = await replay("N3B421 良率为什么低");
   const publish = async (draft: ReportDraft, calls = etch.calls) => {
@@ -291,6 +291,39 @@ async function buildChecks(): Promise<Check[]> {
       const r = await publish(draft);
       if (r.published) return "应退回，却发布了";
       return r.rejectedWith.every((x) => x.kind !== "number") ? null : "退回清单里混进了数字提示";
+    },
+  });
+  c.push({
+    group: D,
+    name: "只有引用对不上（§附录Z）→ 照常发布，引用标在报告上",
+    run: async () => {
+      const r = await publish(edit(etch.draft, (d) => d.evidence.push("[SOP-ETCH-012 §附录Z] 规定季化 50 片")));
+      if (!r.published) return "被退回了，应照常发布";
+      return r.review?.issues.some((x) => x.kind === "cite" && x.text.includes("附录Z")) ? null : "报告上没有标出引用待核对";
+    },
+  });
+  c.push({
+    group: D,
+    name: "退回一次后同样的批次问题原样还在 → 不再退回，照常发布并附上",
+    run: async () => {
+      const draft = edit(etch.draft, (d) => (d.lot_ids = d.lot_ids.filter((x) => x !== "N3B442")));
+      const first = await publish(draft);
+      if (first.published) return "第一次就应退回";
+      const again: LedgerCall = { ...rejected, output: { published: false, issues: first.rejectedWith.map((x) => x.text) } };
+      const r = await publish(draft, [...etch.calls, again]);
+      if (!r.published) return "同样的问题又退回了一次";
+      return r.review?.rounds === 1 && r.review.issues.some((x) => x.kind === "lots") ? null : "报告上没有附没改完的批次问题";
+    },
+  });
+  c.push({
+    group: D,
+    name: "退回一次后冒出新的批次问题 → 照样退回，只列新问题",
+    run: async () => {
+      const draft = edit(etch.draft, (d) => (d.lot_ids = d.lot_ids.filter((x) => x !== "N3B442" && x !== "N3B436")));
+      const old: LedgerCall = { ...rejected, output: { published: false, issues: ["上次的另一条问题"] } };
+      const r = await publish(draft, [...etch.calls, old]);
+      if (r.published) return "应退回，却发布了";
+      return r.rejectedWith.every((x) => x.text !== "上次的另一条问题") ? null : "退回清单里混进了上次的问题";
     },
   });
   c.push({

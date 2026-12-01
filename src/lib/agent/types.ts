@@ -36,6 +36,12 @@ export interface ReviewIssue {
   text: string;
 }
 
+/**
+ * 这类问题要不要退回给模型改。只有批次（影响范围）退回：它是 8D 里最要紧的部分，也是自检真正抓到过错的地方。
+ * 引用和数字只提示不退回，标在报告上给人看：16 份日志里引用检查退回了 5 次，全是自检自己解析错了，一次也没抓到模型编章节。
+ */
+export const blocksPublish = (x: ReviewIssue) => x.kind === "lots";
+
 export type ToolView =
   | { kind: "lots"; lots: LotRow[]; baseline: number }
   | {

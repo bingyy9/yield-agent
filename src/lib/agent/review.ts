@@ -1,8 +1,8 @@
 // 发布前自检：publish_8d_report 真正发布之前，拿报告和「本次对话里工具实际返回过的东西」对一遍账。
 // 查三件事：① 批次和 find_exposed_lots 对不上 ② 引用了知识库里不存在 / 没读过的章节 ③ 写了工具从没返回过的数字。
-// ①② 发现问题不直接发布，而是把问题清单当作工具结果还给模型，让它改完再发（最多退回 MAX_REVIEW_ROUNDS 次）。
-// ③ 只提示不退回：四舍五入、区间、换算这些写法很难判得准，误报时退回只会逼模型反复改对的数，所以照常发布，标在报告上给人看。
-// 批数、片数、片号、过站日期这些和批次有关的数字归 ① 管，照样退回。
+// ① 发现问题不直接发布，而是把问题清单当作工具结果还给模型，让它改完再发（最多退回 MAX_REVIEW_ROUNDS 次）。
+// ②③ 只提示不退回：引用写法五花八门、数字有四舍五入和换算，很难判得准，误报时退回只会逼模型反复改对的地方，
+// 所以照常发布，标在报告上给人看（见 types.ts 的 blocksPublish）。批数、片数、片号、过站日期这些和批次有关的数字归 ① 管，照样退回。
 import { BASELINE_YIELD } from "../fab/core";
 import { getLot } from "../fab/wafers";
 import { getDocument } from "../rag/search";
@@ -88,8 +88,7 @@ export function ledgerFromMessages(messages: unknown[]): Ledger {
   return { calls, texts };
 }
 
-/** 这类问题要不要退回给模型改。数字核对只提示不退回（见文件开头） */
-export const blocksPublish = (x: ReviewIssue) => x.kind !== "number";
+export { blocksPublish } from "./types";
 
 /** 这一轮里、上一次真正发布之后，已经被自检退回了几次。换了一轮提问重新从 0 数 */
 export function rejectionsSoFar(ledger: Ledger) {
@@ -102,6 +101,22 @@ export function rejectionsSoFar(ledger: Ledger) {
     else if (published === false) n++;
   }
   return n;
+}
+
+/**
+ * 这一轮上一次退回时列出的问题。改过的稿子还冒出一模一样的问题，说明模型照着改了也没改掉，
+ * 多半是自检自己判错了（日志 162508：同一处引用退回两次），再退回只是白花一轮，直接发布、标给人看。
+ */
+export function lastRejectedIssues(ledger: Ledger): string[] {
+  const turn = currentTurn(ledger);
+  let last: string[] = [];
+  for (const c of ledger.calls) {
+    if (c.name !== "publish_8d_report" || !c.ok || !inTurn(c, turn)) continue;
+    const o = c.output as { published?: boolean; issues?: unknown } | undefined;
+    if (o?.published === true) last = [];
+    else if (o?.published === false) last = Array.isArray(o.issues) ? o.issues.map(String) : [];
+  }
+  return last;
 }
 
 // ---------- 自检 ----------

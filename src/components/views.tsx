@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { BINS } from "@/lib/fab/core";
 import { highlightMask } from "@/lib/rag/tokenize";
 import type { KbDocType, KbDocument, KbHit } from "@/lib/rag/types";
-import type { Report8D, ReviewIssue, ToolView } from "@/lib/agent/types";
+import { blocksPublish, type Report8D, type ReviewIssue, type ToolView } from "@/lib/agent/types";
 import { BinPareto, CommonalityChart, DataTable, EventTimeline, Figure, MetrologyChart, RadialProfile, Swatch, WaferYieldStrip } from "./charts";
 import { mdShort, pct } from "./format";
 import { MiniWafer } from "./wafer";
@@ -473,7 +473,7 @@ function ReviewView({ issues, attempt, max }: { issues: ReviewIssue[]; attempt: 
     <div className="rounded-lg border border-amber/60 bg-amber-soft/40 px-3.5 py-3">
       <p className="text-[13px] font-semibold text-ink">报告没有发布，退回给模型修改</p>
       <p className="mt-0.5 mb-3 text-xs leading-relaxed text-ink-2">
-        自动核对了报告里的批次和知识库引用，下面这些和工具实际返回的数据对不上。这是第 <span className="num">{attempt}</span> 次退回，最多退回 <span className="num">{max}</span> 次。
+        自动核对了报告里的批次和影响范围，下面这些和工具实际返回的数据对不上。这是第 <span className="num">{attempt}</span> 次退回，最多退回 <span className="num">{max}</span> 次。
       </p>
       <IssueGroups issues={issues} />
     </div>
@@ -488,19 +488,19 @@ const SEVERITY: Record<Report8D["severity"], { bg: string; fg: string; label: st
   低: { bg: "#e6ebee", fg: "#52606d", label: "严重度 低" },
 };
 
-/** 自检结果分两类：批次、引用没改完的（会退回，退满了还没改好）；数字对不上的（只提示，不退回） */
+/** 自检结果分两类：批次没改完的（会退回，退满了或改了还在）；引用、数字对不上的（只提示，不退回） */
 function splitReview(v: NonNullable<Report8D["review"]>) {
-  return { unresolved: v.issues.filter((x) => x.kind !== "number"), numbers: v.issues.filter((x) => x.kind === "number") };
+  return { unresolved: v.issues.filter(blocksPublish), notes: v.issues.filter((x) => !blocksPublish(x)) };
 }
 
 function reviewText(v: NonNullable<Report8D["review"]>) {
-  const { unresolved, numbers } = splitReview(v);
+  const { unresolved, notes } = splitReview(v);
   const head = unresolved.length
     ? `退回 ${v.rounds} 次后仍有 ${unresolved.length} 处未改完，请人工核对`
     : v.rounds
       ? `通过（退回修改 ${v.rounds} 次）`
       : "通过";
-  return numbers.length ? `${head}；${numbers.length} 处数字待人工核对` : head;
+  return notes.length ? `${head}；${notes.length} 处待人工核对` : head;
 }
 
 export function reportMarkdown(r: Report8D) {
@@ -535,11 +535,11 @@ ${reviewMarkdown(r.review)}`;
 
 function reviewMarkdown(v: Report8D["review"]) {
   if (!v) return "";
-  const { unresolved, numbers } = splitReview(v);
+  const { unresolved, notes } = splitReview(v);
   const list = (xs: ReviewIssue[]) => xs.map((x) => `- ${x.text}`).join("\n");
   return [
     unresolved.length ? `\n## 自检未通过的项（请人工核对）\n${list(unresolved)}\n` : "",
-    numbers.length ? `\n## 数字待人工核对（自检只提示，不退回）\n${list(numbers)}\n` : "",
+    notes.length ? `\n## 待人工核对（自检只提示，不退回）\n${list(notes)}\n` : "",
   ].join("");
 }
 
@@ -652,9 +652,9 @@ export function ReportCard({ report: r }: { report: Report8D }) {
   );
 }
 
-/** 报告末尾的自检结果：批次、引用没改完的问题；数字对不上的提示 */
+/** 报告末尾的自检结果：批次没改完的问题；引用、数字对不上的提示 */
 function ReviewNotes({ review }: { review: NonNullable<Report8D["review"]> }) {
-  const { unresolved, numbers } = splitReview(review);
+  const { unresolved, notes } = splitReview(review);
   return (
     <>
       {!!unresolved.length && (
@@ -663,13 +663,13 @@ function ReviewNotes({ review }: { review: NonNullable<Report8D["review"]> }) {
           <IssueGroups issues={unresolved} />
         </section>
       )}
-      {!!numbers.length && (
+      {!!notes.length && (
         <section className="border-t border-line-soft py-3.5">
-          <h4 className="text-[13px] font-semibold text-ink">数字待人工核对</h4>
+          <h4 className="text-[13px] font-semibold text-ink">待人工核对</h4>
           <p className="mt-0.5 mb-2 text-xs leading-relaxed text-muted">
-            这些数字在工具返回里没找到原值，可能是模型自己推算、四舍五入或换了写法。自检只提示、不退回，请对照证据看一眼。
+            自检没能确认这些地方：引用的章节没对上，或数字在工具返回里没找到原值（可能是推算、四舍五入或换了写法）。自检只提示、不退回，请对照证据看一眼。
           </p>
-          <IssueGroups issues={numbers} />
+          <IssueGroups issues={notes} />
         </section>
       )}
     </>

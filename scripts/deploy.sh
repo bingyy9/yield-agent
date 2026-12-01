@@ -11,10 +11,11 @@ if [ -n "$(git status --porcelain)" ]; then
   echo "⚠️  有未提交的改动，也会一起部署上去"
 fi
 
-echo "▶ 本地类型检查和 lint"
+echo "▶ 本地类型检查、lint、知识库检查、自检回归测试"
 npx tsc --noEmit
 npm run lint --silent
 npm run kb:check --silent
+npm run test:review --silent -- --fail
 
 echo "▶ 上传代码到 $HOST:$DIR"
 rsync -az --delete --exclude node_modules --exclude .next --exclude .env.local --exclude .git --exclude .DS_Store --exclude tsconfig.tsbuildinfo --exclude .cache ./ "$HOST:$DIR/"

@@ -1,6 +1,8 @@
 // 发布前自检：publish_8d_report 真正发布之前，拿报告和「本次对话里工具实际返回过的东西」对一遍账。
 // 查三件事：① 批次和 find_exposed_lots 对不上 ② 引用了知识库里不存在 / 没读过的章节 ③ 写了工具从没返回过的数字。
 // 发现问题不直接发布，而是把问题清单当作工具结果还给模型，让它改完再发（最多退回 MAX_REVIEW_ROUNDS 次）。
+import { BASELINE_YIELD } from "../fab/core";
+import { getLot } from "../fab/wafers";
 import { getDocument } from "../rag/search";
 import { Pool, checkSlotLists, findCites, lotSegments, maskIds, passDateIn, sameSection, sentences, tokenize, traceNumbers } from "./numbers";
 import type { ReviewIssue } from "./types";
@@ -16,12 +18,18 @@ export interface LedgerCall {
   /** 模型看到的工具返回（forModel），解析成对象；报错时是错误信息 */
   output: unknown;
   ok: boolean;
+  /** 第几轮提问时调用的（从 0 数，对应 texts 的下标）。没有就当作是当前这一轮 */
+  turn?: number;
 }
 export interface Ledger {
   calls: LedgerCall[];
-  /** 用户说过的话：提问里的数字也算有来源 */
+  /** 用户说过的话：提问里的数字也算有来源。最后一条是当前这一轮的提问 */
   texts: string[];
 }
+
+/** 当前是第几轮：用户提了几次问题减一 */
+const currentTurn = (ledger: Ledger) => Math.max(0, ledger.texts.length - 1);
+const inTurn = (c: LedgerCall, turn: number) => c.turn === undefined || c.turn === turn;
 
 const parse = (s: unknown) => {
   if (typeof s !== "string") return s;
@@ -41,8 +49,10 @@ export function ledgerFromMessages(messages: unknown[]): Ledger {
   const calls: LedgerCall[] = [];
   const texts: string[] = [];
   const byId = new Map<string, LedgerCall>();
+  // 用户每说一句话（不是只装着工具结果的 user 消息）就是新的一轮；第一句话之前的调用算第 0 轮
+  const turn = () => Math.max(0, texts.length - 1);
   const add = (id: string, name: string, input: unknown) => {
-    const c: LedgerCall = { name, input, output: undefined, ok: false };
+    const c: LedgerCall = { name, input, output: undefined, ok: false, turn: turn() };
     calls.push(c);
     byId.set(id, c);
   };
@@ -76,11 +86,12 @@ export function ledgerFromMessages(messages: unknown[]): Ledger {
   return { calls, texts };
 }
 
-/** 上一次真正发布之后，已经被自检退回了几次 */
+/** 这一轮里、上一次真正发布之后，已经被自检退回了几次。换了一轮提问重新从 0 数 */
 export function rejectionsSoFar(ledger: Ledger) {
   let n = 0;
+  const turn = currentTurn(ledger);
   for (const c of ledger.calls) {
-    if (c.name !== "publish_8d_report" || !c.ok) continue;
+    if (c.name !== "publish_8d_report" || !c.ok || !inTurn(c, turn)) continue;
     const published = (c.output as { published?: boolean } | undefined)?.published;
     if (published === true) n = 0;
     else if (published === false) n++;
@@ -123,7 +134,8 @@ const slotText = (xs: number[]) => xs.map((x) => `#${x}`).join("、");
 export function reviewReport(r: ReportDraft, ledger: Ledger): ReviewIssue[] {
   const ok = ledger.calls.filter((c) => c.ok && c.name !== "publish_8d_report");
   const asked = lotIdsIn(ledger.texts.at(-1) ?? ""); // 只看最近一次提问，追问时不拿上一轮的批次来要求
-  const issues = [...checkLots(r, ok, asked), ...checkCites(r, ok), ...checkNumbers(r, ok, ledger.texts)];
+  // 引用和数字认整个对话里查到过的（上一轮读过的文档、拿到过的数据这一轮照样能用）；批次只认这一轮的查询，见 exposuresFor
+  const issues = [...checkLots(r, ok, asked, currentTurn(ledger)), ...checkCites(r, ok), ...checkNumbers(r, ok, ledger.texts)];
   const seen = new Set<string>();
   return issues.filter((x) => !seen.has(x.text) && !!seen.add(x.text));
 }
@@ -131,13 +143,17 @@ export function reviewReport(r: ReportDraft, ledger: Ledger): ReviewIssue[] {
 // ① 批次：lot_ids、D3 / 证据里的批数、片数、片号、过站日期，都要和 find_exposed_lots 一致。
 // 同一腔体查过好几次（换了 since / until，或者为了找对照组放宽日期）时，认 lot_ids 能完整覆盖的那次里批次最多的；
 // 一次都覆盖不了才认最近一次。不能死认最后一次：模型查完正确范围后再放宽日期看对照组，lot_ids 不该被逼着把对照组也算进来。
-// 报告里点名了哪几个腔体就核对哪几个（一份报告可能同时处理两个腔体，lot_ids 是它们的并集）
-function exposuresFor(r: ReportDraft, calls: LedgerCall[]): Exposure[] {
+// 报告里点名了哪几个腔体就核对哪几个（一份报告可能同时处理两个腔体，lot_ids 是它们的并集）。
+// 多轮对话只认这一轮查的：上一轮查过 ETCH-07 C、这一轮问的是另一批，不能拿上一轮的结果要求这一轮的报告。
+// 这一轮没查过时，才回头找上一轮里和 lot_ids 有交集的结果（比如追问「把刚才的报告改一下再发一次」）。
+const exposuresOf = (calls: LedgerCall[]) =>
+  calls.map((c) => (c.name === "find_exposed_lots" ? (c.output as Exposure | undefined) : undefined)).filter((e): e is Exposure => !!e?.lots);
+function exposuresFor(r: ReportDraft, calls: LedgerCall[], turn: number): Exposure[] {
   const ids = new Set(r.lot_ids.map((x) => x.trim().toUpperCase()));
+  let found = exposuresOf(calls.filter((c) => inTurn(c, turn)));
+  if (!found.length) found = exposuresOf(calls).filter((e) => e.lots.some((l) => ids.has(l.lotId)));
   const byKey = new Map<string, Exposure[]>();
-  for (const c of calls) {
-    const e = c.name === "find_exposed_lots" ? (c.output as Exposure | undefined) : undefined;
-    if (!e?.lots) continue;
+  for (const e of found) {
     const key = `${e.tool} ${e.chamber}`.toUpperCase();
     const prev = byKey.get(key) ?? [];
     byKey.delete(key); // 重新插入，让 Map 的顺序 = 最后一次查询的先后
@@ -156,14 +172,36 @@ function exposuresFor(r: ReportDraft, calls: LedgerCall[]): Exposure[] {
   return byTool.length ? byTool : [all.at(-1)!];
 }
 
-function checkLots(r: ReportDraft, calls: LedgerCall[], asked: string[]): ReviewIssue[] {
+/** D3 里写明了这次不需要围堵：「无需围堵」「不需要扣留任何批次」「暂不需要采取围堵措施」「无需拦截」「不涉及 hold」…… */
+const NO_CONTAINMENT = /(?:无需|无须|不需要?|不必|不用|暂不|没有必要)[^。；;\n]{0,10}?(?:围堵|扣留|拦截|隔离|扣批|hold)|不涉及[^。；;\n]{0,6}?(?:围堵|扣留|拦截|hold)/i;
+
+/** 用户问的批次里，不查影响范围就不能说「不需要围堵」的：在制批（问的就是它会不会受影响），以及良率明显偏低的批次 */
+function needsExposure(asked: string[]) {
+  return asked.flatMap((id) => {
+    const lot = getLot(id);
+    if (!lot) return [];
+    if (lot.yield === null) return [`${id} 是在制批`];
+    if (lot.yield < BASELINE_YIELD - 0.03) return [`${id} 良率明显低于基线`];
+    return [];
+  });
+}
+
+function checkLots(r: ReportDraft, calls: LedgerCall[], asked: string[], turn: number): ReviewIssue[] {
   const out: ReviewIssue[] = [];
   const add = (text: string) => out.push({ kind: "lots", text });
-  const exps = exposuresFor(r, calls);
+  const head = `${r.title}\n${r.d2_problem}`.toUpperCase();
+  // 用户问的批次，报告的问题描述里至少要提到一个（一次问了好几批、每个根因各出一份 8D 时，每份只需提到它自己那批）
+  if (asked.length && !asked.some((x) => head.includes(x)))
+    add(`用户问的是 ${asked.join("、")}，但报告标题和 D2 问题描述里都没有${asked.length > 1 ? "其中任何一个" : "它"}。8D 要回答用户的问题；调查中发现的其他批次的问题，在总结里提一句、建议另开调查即可。`);
+
+  const exps = exposuresFor(r, calls, turn);
   if (!exps.length) {
-    // 确实没有设备根因、不需要围堵的报告，D3 里写明了就不拦
-    if (!/无需围堵|不需要围堵|无需扣留|不涉及围堵/.test(r.d3_containment.join("\n")))
+    // 确实没有设备根因、不需要围堵的报告，D3 里写明了就不拦；但问的是在制批或低良率批次时，没查过影响范围就说不需要围堵是拍脑袋
+    const risky = exposuresOf(calls).length ? [] : needsExposure(asked);
+    if (!NO_CONTAINMENT.test(r.d3_containment.join("\n")))
       add("还没有调用 find_exposed_lots 查影响范围，lot_ids 和 D3 围堵无从核对。先查清受影响的批次和片号再发布；如果这次确实不需要围堵，在 D3 里写明原因。");
+    else if (risky.length)
+      add(`D3 写了不需要围堵，但 ${risky.join("、")}，还没用 find_exposed_lots 查过影响范围。先用共性分析找出可疑腔体，查清它影响了哪些批次，再决定要不要围堵。`);
     return out;
   }
   const label = (e: Exposure) => `${e.tool} ${e.chamber}，since ${e.since}${e.until ? `，until ${e.until}` : ""}`;
@@ -186,11 +224,6 @@ function checkLots(r: ReportDraft, calls: LedgerCall[], asked: string[]): Review
           ? `注意 ${extra.filter((x) => asked.includes(x)).join("、")} 是用户问的批次，不要把它从 lot_ids 删掉：它不在上面的结果里，说明还没对它的可疑腔体查影响范围，补查一次 find_exposed_lots。`
           : ""),
     );
-  // 用户问的批次，报告的问题描述里至少要提到
-  const head = `${r.title}\n${r.d2_problem}`.toUpperCase();
-  const ignored = asked.filter((x) => !head.includes(x));
-  if (ignored.length) add(`用户问的是 ${ignored.join("、")}，但报告标题和 D2 问题描述里都没有它。8D 要回答用户的问题；调查中发现的其他批次的问题，在总结里提一句、建议另开调查即可。`);
-
   // 在制批次都要在 D3 里有处置
   const d3All = r.d3_containment.join("\n").toUpperCase();
   const unhandled = wip.filter((l) => !d3All.includes(l.lotId));
@@ -252,7 +285,7 @@ function checkLots(r: ReportDraft, calls: LedgerCall[], asked: string[]): Review
 
     // 「自 10-14 复机以来」：句子里列出的批次不能早于这个日期
     for (const s of sentences(text)) {
-      for (const m of s.matchAll(/(?:自|从)\s*((?:20\d{2}[-/.年])?\d{1,2}[-/.月]\d{1,2}日?)[^。；;\n]{0,16}?(?:起|以来|之后|以后)/g)) {
+      for (const m of s.matchAll(/(?:自|从)\s*((?:20\d{2}\s*[-/.年]\s*)?\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?)[^。；;\n]{0,16}?(?:起|以来|之后|以后)/g)) {
         const key = tokenize(m[1]).find((t) => t.kind === "date")?.key;
         if (!key) continue;
         const early = lotIdsIn(s)

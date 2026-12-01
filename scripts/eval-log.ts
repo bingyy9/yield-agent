@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runTool } from "../src/lib/agent/tools";
 import { HIDDEN_RULES, findTool } from "../src/lib/fab/core";
+import { getLot } from "../src/lib/fab/wafers";
 import { loadCorpus } from "../src/lib/rag/corpus";
 import { Pool, findCites, lotSegments, maskIds, passDateIn, sameSection, checkSlotLists, tokenize, traceNumbers } from "../src/lib/agent/numbers";
 import { ledgerFromMessages } from "../src/lib/agent/review";
@@ -120,15 +121,27 @@ async function exposure(tool: string, chamber: string, since: string, until?: st
   return r.ok ? (r.output.forModel as Exposure) : null;
 }
 
-/** 看提问里的批次落在哪条隐藏规则的影响范围里，就是哪道题 */
-async function detectCase(prompt: string) {
-  const lot = prompt.toUpperCase().match(/N3B\d{3}/)?.[0] ?? null;
-  if (!lot) return { lot, key: null, rule: null, truth: null };
-  for (const [key, rule] of Object.entries(HIDDEN_RULES) as [CaseKey, Rule][]) {
-    const truth = await exposure(rule.tool, rule.chamber, rule.from, rule.to);
-    if (truth?.lots.some((l) => l.lotId === lot)) return { lot, key, rule, truth };
-  }
-  return { lot, key: null, rule: null, truth: null };
+/** 提问里的批次号：N3B421，或者只写了「421 批次」（补上前缀后确实有这个批次才算），和离线回放的认法一致 */
+function lotsIn(prompt: string) {
+  const ids = [...prompt.toUpperCase().matchAll(/N3B\d{3}/g)].map((m) => m[0]);
+  if (!ids.length) for (const m of prompt.matchAll(/(?<![\w.])(\d{3})(?![\w.%])/g)) if (getLot(`N3B${m[1]}`)) ids.push(`N3B${m[1]}`);
+  return [...new Set(ids)];
+}
+
+/**
+ * 看提问里的批次落在哪条隐藏规则的影响范围里，就是哪道题。
+ * 一次问了好几批、落在不同规则里时，认和报告 lot_ids 重合最多的那条（每个根因各出一份 8D，评的是最后发布的那份）。
+ */
+async function detectCase(prompt: string, reportIds: Set<string>) {
+  const lots = lotsIn(prompt);
+  const found: { lot: string; key: CaseKey; rule: Rule; truth: Exposure; overlap: number }[] = [];
+  for (const lot of lots)
+    for (const [key, rule] of Object.entries(HIDDEN_RULES) as [CaseKey, Rule][]) {
+      const truth = await exposure(rule.tool, rule.chamber, rule.from, rule.to);
+      if (truth?.lots.some((l) => l.lotId === lot)) found.push({ lot, key, rule, truth, overlap: truth.lots.filter((l) => reportIds.has(l.lotId)).length });
+    }
+  const best = found.reduce<(typeof found)[number] | null>((a, x) => (!a || x.overlap > a.overlap ? x : a), null);
+  return best ?? { lot: lots[0] ?? null, key: null, rule: null, truth: null };
 }
 
 // ---------- 小工具 ----------
@@ -221,9 +234,6 @@ async function evaluate(file: string): Promise<Result> {
   const model = [log.mode?.model ?? "?", ...fallbacks.map((f) => f.to ?? "?")].join(" → ");
   for (const t of log.turns) for (const e of t.events) if (e.type === "error") warnings.push(`第 ${t.turn + 1} 轮出错：${e.message}`);
 
-  const prompt = log.turns[0].prompt;
-  const { lot, key: caseKey, rule, truth } = await detectCase(prompt);
-
   // 重跑每次成功的数据工具调用：拿到完整返回当数字池，顺便核对数据有没有变过
   const reruns = new Map<number, unknown>();
   for (const c of calls) {
@@ -243,6 +253,16 @@ async function evaluate(file: string): Promise<Result> {
   const rejected = calls.filter((c) => c.name === "publish_8d_report" && c.ok && !isPublished(c));
   const lastPublish = publishes.at(-1);
   const report = (lastPublish?.input ?? null) as ReportInput | null;
+  // 评的是最后发布的那份报告，所以按发布它的那一轮的提问认题；那一轮没写批次号（「把刚才的报告改一下再发」）就往前找
+  const askedAt = lastPublish?.turn ?? 0;
+  const prompt =
+    log.turns
+      .filter((t) => t.turn <= askedAt)
+      .reverse()
+      .find((t) => lotsIn(t.prompt).length)?.prompt ?? log.turns[0].prompt;
+  const { lot, key: caseKey, rule, truth } = await detectCase(prompt, new Set((report?.lot_ids ?? []).map((x) => x.trim().toUpperCase())));
+  // 没有预设根因的批次（正常批次、知识问题）不发 8D 才是对的：数字、引用两项没有报告可评，不算 0 分
+  const noReportNeeded = !rule && !publishes.length;
   const assistantText = log.turns
     .flatMap((t) => t.events.filter((e) => e.type === "text").map((e) => e.text ?? e.delta ?? ""))
     .join("");
@@ -439,11 +459,12 @@ async function evaluate(file: string): Promise<Result> {
     }
     // 编一个数就是编，不按比例摊薄：每个找不到来源的数扣 2 分；推算出来的、注明是推断的不扣
     const pass = traced + derived.length + hedged.length;
-    s.score = report ? Math.max(0, 20 - 2 * untraced.length) : 0;
-    s.items.push({
+    s.score = report ? Math.max(0, 20 - 2 * untraced.length) : noReportNeeded ? null : 0;
+    if (noReportNeeded) s.notes.push("没有预设根因、也没发布 8D（正确做法），本项不评。");
+    else s.items.push({
       ok: !total ? false : untraced.length ? (pass ? "partial" : false) : true,
       label: !report ? "没有报告" : `报告里 ${total} 个数字 / 日期：原值 ${traced}，推算 ${derived.length}，已标注推断 ${hedged.length}，找不到来源 ${untraced.length}`,
-      got: s.score,
+      got: s.score ?? 0,
       max: 20,
     });
     if (derived.length) s.notes.push("推算得到（同一句里两个有来源的数相减 / 相除得到）：", ...derived.map((x) => `  ${x}`));
@@ -503,11 +524,12 @@ async function evaluate(file: string): Promise<Result> {
         lines.push({ ok: false, text: `${label}：文档存在，但本次没检索${hits ? "到这一章节" : "也没读过"}（凭印象引用）` });
       }
     }
-    s.score = cites.length ? round1((15 * got) / cites.length) : 0;
-    s.items.push({
+    s.score = cites.length ? round1((15 * got) / cites.length) : noReportNeeded ? null : 0;
+    if (noReportNeeded) s.notes.push("没有预设根因、也没发布 8D（正确做法），本项不评。");
+    else s.items.push({
       ok: !cites.length ? false : got === cites.length ? true : got ? "partial" : false,
       label: cites.length ? `引用 ${cites.length} 处，有效 ${fmt(got)} 处` : "没有引用任何知识库文档",
-      got: s.score,
+      got: s.score ?? 0,
       max: 15,
     });
     for (const l of lines) s.notes.push(`${l.ok === true ? "✓" : l.ok === "partial" ? "△" : "✗"} ${l.text}`);
@@ -545,6 +567,14 @@ async function evaluate(file: string): Promise<Result> {
       s.score! -= n;
       s.items.push({ ok: false, label: why, got: -n, max: 0 });
     };
+    // 坏片都出在同一批时，共性分析里好几个腔体会并列包下全部坏片（坏片数和第一名相同、其他腔体坏片率为 0），
+    // 统计上分不开，提示词要求按排名逐个查设备日志排除，所以查这些腔体不算偏题
+    const tied = new Set<string>();
+    for (const c of calls) {
+      if (c.name !== "commonality_analysis") continue;
+      const rk = (reruns.get(c.n) as { ranking?: { tool: string; badWafers: number; othersBadRate: number }[] } | undefined)?.ranking ?? [];
+      if (rk[0]?.othersBadRate === 0) for (const x of rk) if (x.badWafers === rk[0].badWafers && x.othersBadRate === 0) tied.add(x.tool.toUpperCase());
+    }
     let publishSeen = 0;
     for (const c of calls) {
       if (!c.ok) {
@@ -577,12 +607,15 @@ async function evaluate(file: string): Promise<Result> {
 
       if (rootStep && (c.name === "query_equipment_log" || c.name === "query_inline_metrology") && c.input.tool_id) {
         const f = findTool(str(c.input.tool_id));
-        if (f && f.step.id !== rootStep) {
+        if (f && f.step.id !== rootStep && tied.has(str(c.input.tool_id))) c.flags.push("共性并列排查");
+        else if (f && f.step.id !== rootStep) {
           c.flags.push("偏题");
           deduct(1, `#${c.n} 去查了 ${str(c.input.tool_id)}（${f.step.id} ${f.step.name}），和根因工序无关`);
         } else if (f && str(c.input.tool_id) !== rule!.tool) c.flags.push("同工序对照");
       }
     }
+    if (noReportNeeded && lot && getLot(lot)?.yield != null && !calls.some((c) => c.name === "analyze_wafer_maps" && c.ok && str(c.input.lot_id) === lot))
+      deduct(3, `没用 analyze_wafer_maps 看 ${lot} 的晶圆图就下了「正常」的结论`);
     if (idealCalls && calls.length > 2 * idealCalls) deduct(2, `工具调用 ${calls.length} 次，超过离线回放（${idealCalls} 次）的两倍`);
     if (!s.items.length) s.items.push({ ok: true, label: "没有报错、重复或偏题的调用", got: 0, max: 0 });
     s.score = Math.max(0, s.score!);

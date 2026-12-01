@@ -12,6 +12,7 @@
     "kb:check": "tsx scripts/build-kb.ts --check",
     "kb:eval": "tsx scripts/eval-kb.ts",
     "eval:log": "tsx scripts/eval-log.ts",
+    "test:review": "tsx scripts/test-review.ts",
     "cost": "tsx scripts/cost-report.ts"
   },
   "dependencies": {

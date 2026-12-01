@@ -26,6 +26,8 @@ const slotList = (slots: number[]) => slots.map((s) => `#${s}`).join("、");
 
 class Session {
   private n = 0;
+  /** 用户问到的批次（可能不止一个，也可能是在制批），报告里要交代它们和这次调查的关系 */
+  asked: string[] = [];
   /** 本次回放调用过的工具和结果，发布前自检用（和在线模式从对话记录里还原的账本是同一个东西） */
   private ledger: Ledger;
   constructor(private emit: Emit, private signal: AbortSignal, prompt: string) {
@@ -92,6 +94,30 @@ async function searchKb(s: Session, input: Record<string, unknown>): Promise<KbH
 }
 
 const cite = (h: Pick<KbHit, "docId" | "section">) => `[${h.docId} §${h.section}]`;
+
+/** 用户问的、但这次没有直接调查的批次（在制批，或一次问了好几批）在不在这次的影响范围里，写进 D2 和结论，免得答非所问 */
+function askedNote(s: Session, lotId: string, exp: Json) {
+  return s.asked
+    .filter((id) => id !== lotId)
+    .map((id) => {
+      const l = exp.lots.find((x: Json) => x.lotId === id);
+      return l
+        ? `用户问的 ${id} 在本次影响范围内（${l.date} 过站，片号 ${slotList(l.slots)}）。`
+        : `用户问的 ${id} 不在 ${exp.tool} 腔体 ${exp.chamber} 这次的影响范围内。`;
+    })
+    .join("");
+}
+
+/** 发布 8D。被发布前自检退回时如实说出来（回放是固定脚本，不会像模型那样改稿重发），返回 null */
+async function publish(s: Session, input: Record<string, unknown>): Promise<Json | null> {
+  const { data } = await s.tool("publish_8d_report", input);
+  if (s.aborted) return null;
+  if (data.published === false) {
+    await s.say(`发布前自检退回了这份草稿：\n${(data.issues as string[]).map((x) => `- ${x}`).join("\n")}\n离线回放是固定脚本，不会自动改稿；切到「在线」模式由大模型调查时，它会按这些问题改完再发布。`);
+    return null;
+  }
+  return data;
+}
 
 // ---------- 场景 A：存储节点刻蚀腔体边缘 CD 收缩 → Bin 7 边缘环 ----------
 
@@ -204,11 +230,12 @@ async function edgeRing(s: Session, lotId: string) {
   );
 
   const affectedLots = exp.lots.map((l: Json) => l.lotId);
-  const rep = await s.tool("publish_8d_report", {
+  const note = askedNote(s, lotId, exp);
+  const rep = await publish(s, {
     title: `${top.tool} 腔体 ${top.chamber} 换聚焦环后边缘 CD 收缩导致 Bin 7 数据保持失效`,
     severity: "高",
     lot_ids: affectedLots,
-    d2_problem: `${lotId} CP 良率 ${pct(me.yield)}，比基线 ${pct(lots.baselineYield)} 低 ${gap(lots.baselineYield, me.yield)} 个百分点。Bin 7（数据保持）失效率 ${pct(b7.rate, 2)}，为基线的 ${b7.ratioToBaseline} 倍，呈边缘环分布（r > 0.8），只出现在经过 ${top.tool} 腔体 ${top.chamber} 的晶圆上。`,
+    d2_problem: `${note}${lotId} CP 良率 ${pct(me.yield)}，比基线 ${pct(lots.baselineYield)} 低 ${gap(lots.baselineYield, me.yield)} 个百分点。Bin 7（数据保持）失效率 ${pct(b7.rate, 2)}，为基线的 ${b7.ratioToBaseline} 倍，呈边缘环分布（r > 0.8），只出现在经过 ${top.tool} 腔体 ${top.chamber} 的晶圆上。`,
     d3_containment: [
       `${top.tool} 腔体 ${top.chamber} 立即停机（Tool Down），待边缘 CD 复验合格后再放行`,
       ...wip.map((l: Json) => `扣留在制批 ${l.lotId} 片号 ${slotList(l.slots)}，CP 前加做边缘 die tREF 加严筛选`),
@@ -235,9 +262,9 @@ async function edgeRing(s: Session, lotId: string) {
     ],
     confidence: 0.92,
   });
-  if (s.aborted) return;
+  if (!rep) return;
   await s.say(
-    `8D 草稿已生成（${(rep.data as Json).reportId}）。结论：${md(pmDate)} 换聚焦环后季化不足、漏检边缘 CD，导致 ${top.tool} 腔体 ${top.chamber} 边缘 CD 收缩，引起 Bin 7 边缘环失效。` +
+    `${note}8D 草稿已生成（${rep.reportId}）。结论：${md(pmDate)} 换聚焦环后季化不足、漏检边缘 CD，导致 ${top.tool} 腔体 ${top.chamber} 边缘 CD 收缩，引起 Bin 7 边缘环失效。` +
       `最紧急的是先停 ${top.chamber} 腔，并扣住在制的 ${wip.length} 批 ${exp.totals.wipWafers} 片。报告可以直接导出给模块和设备工程师会签。`,
   );
 }
@@ -289,11 +316,12 @@ async function scratch(s: Session, lotId: string) {
   );
   const exp = (await s.tool("find_exposed_lots", { tool_id: top.tool, chamber: top.chamber, since: "2026-09-29", until: "2026-10-07" })).data;
   if (s.aborted) return;
-  const rep = await s.tool("publish_8d_report", {
+  const note = askedNote(s, lotId, exp);
+  const rep = await publish(s, {
     title: `${top.tool} 研磨头 ${top.chamber} 抛光垫寿命末期与保持环压力波动导致划伤`,
     severity: "中",
     lot_ids: exp.lots.map((l: Json) => l.lotId),
-    d2_problem: `${lotId} 良率 ${pct(sum.yield)}，Bin 6 失效率 ${pct(b6.rate, 2)}（基线的 ${b6.ratioToBaseline} 倍），${sc.length} 片呈弧形划伤，集中在 ${top.tool}/${top.chamber}。`,
+    d2_problem: `${note}${lotId} 良率 ${pct(sum.yield)}，Bin 6 失效率 ${pct(b6.rate, 2)}（基线的 ${b6.ratioToBaseline} 倍），${sc.length} 片呈弧形划伤，集中在 ${top.tool}/${top.chamber}。`,
     d3_containment: [
       `2026-09-29 至 2026-10-07 窗口内共 ${exp.totals.lots} 批 ${exp.totals.wafers} 片受影响：${exp.lots.map((l: Json) => `${l.lotId}（${l.date} 过站，片号 ${l.slots.join("、")}）`).join("；")}。已完成 CP，划伤片按 Bin 6 正常剔除`,
       `10 月 7 日换垫后的批次缺陷数已恢复，无需扣留`,
@@ -311,8 +339,8 @@ async function scratch(s: Session, lotId: string) {
     d7_preventive: [`CMP 后 Surfscan 划伤类缺陷 > 50 自动扣留`, `膜片磨损检查加入每次换垫 PM 清单`],
     confidence: 0.86,
   });
-  if (s.aborted) return;
-  await s.say(`8D 草稿已生成（${(rep.data as Json).reportId}）。这次影响只有 ${exp.totals.wafers} 片，换垫后已恢复；这是 ${c.docId} 的教训第二次被踩中，重点是让 90% 寿命上限和保持环压力互锁真正写进 SOP。`);
+  if (!rep) return;
+  await s.say(`${note}8D 草稿已生成（${rep.reportId}）。这次影响只有 ${exp.totals.wafers} 片，换垫后已恢复；这是 ${c.docId} 的教训第二次被踩中，重点是让 90% 寿命上限和保持环压力互锁真正写进 SOP。`);
 }
 
 // ---------- 场景 C：TiN 喷淋头堵塞 → Bin 4 中心团簇 ----------
@@ -356,11 +384,12 @@ async function center(s: Session, lotId: string) {
   );
   const exp = (await s.tool("find_exposed_lots", { tool_id: top.tool, chamber: top.chamber, since: "2026-10-13", until: "2026-10-18" })).data;
   if (s.aborted) return;
-  const rep = await s.tool("publish_8d_report", {
+  const note = askedNote(s, lotId, exp);
+  const rep = await publish(s, {
     title: `${top.tool} 腔体 ${top.chamber} 喷淋头中心堵塞导致 TiN 偏薄与 IDD 漏电`,
     severity: "中",
     lot_ids: exp.lots.map((l: Json) => l.lotId),
-    d2_problem: `${lotId} 良率 ${pct(sum.yield)}，Bin 4 失效率 ${pct(b4.rate, 2)}（基线的 ${b4.ratioToBaseline} 倍），${cc.length} 片中心团簇。`,
+    d2_problem: `${note}${lotId} 良率 ${pct(sum.yield)}，Bin 4 失效率 ${pct(b4.rate, 2)}（基线的 ${b4.ratioToBaseline} 倍），${cc.length} 片中心团簇。`,
     d3_containment: [
       `2026-10-13 至 2026-10-18 窗口内共 ${exp.totals.lots} 批 ${exp.totals.wafers} 片受影响：${exp.lots.map((l: Json) => `${l.lotId}（${l.date} 过站，片号 ${l.slots.join("、")}）`).join("；")}。已完成 CP`,
       `10 月 18 日换喷淋头后无新增风险批次`,
@@ -378,27 +407,64 @@ async function center(s: Session, lotId: string) {
     d7_preventive: [`推动 ${c.docId} 遗留提议结案：TiCl4 MFC 偏差 > 3% 设为互锁并写入 SOP-DEP-008`, `TiN 厚度量测扩展为 13 点并监控中心/边缘比`],
     confidence: 0.88,
   });
-  if (s.aborted) return;
-  await s.say(`8D 草稿已生成（${(rep.data as Json).reportId}）。喷淋头已换，影响限于 ${exp.totals.wafers} 片；重点是把 MFC 偏差互锁补上——这次两次告警都没有触发停机。`);
+  if (!rep) return;
+  await s.say(`${note}8D 草稿已生成（${rep.reportId}）。喷淋头已换，影响限于 ${exp.totals.wafers} 片；重点是把 MFC 偏差互锁补上——这次两次告警都没有触发停机。`);
 }
 
 // ---------- 入口 ----------
 
+/**
+ * 提问里的批次号：N3B417、n3b417，以及只写了数字的「421 批次」（要真有 N3B421 这一批才算）。
+ * known 是存在的批次，unknown 是写了 N3B 编号但查无此批的。
+ */
+function lotsIn(prompt: string) {
+  const ids = [...prompt.toUpperCase().matchAll(/N3B\d{3}/g)].map((m) => m[0]);
+  for (const m of prompt.matchAll(/(?<![\w.])(\d{3})(?![\w.%])/g)) if (getLot(`N3B${m[1]}`)) ids.push(`N3B${m[1]}`);
+  const uniq = [...new Set(ids)];
+  return { known: uniq.filter((id) => getLot(id)), unknown: uniq.filter((id) => !getLot(id)) };
+}
+
+/** 像不像在问「哪批良率有问题、为什么」：没写批次号时，这类问题从良率最低的批次查起；别的问题（知识类、闲聊）回放答不了 */
+const INVESTIGATE = /良率|根因|原因|失效|异常|8D|最差|最低|掉|低|yield|root cause/i;
+
+const SCOPE =
+  "离线回放模式只演示预设的批次调查流程，没法回答知识类或自由提问。问题里带上批次号（比如 N3B417、N3B409、N3B412）就能看对应的调查；点「新调查」后在页头切到「在线」，就会由大模型实时调查并回答任意问题（需要服务端在 .env.local 里配置 ANTHROPIC_API_KEY 或 LLM_API_KEY）。";
+
 export async function runReplay(prompt: string, turn: number, emit: Emit, signal: AbortSignal) {
   const s = new Session(emit, signal, prompt);
-  const mentioned = prompt.toUpperCase().match(/N3B\d{3}/)?.[0];
-  if (turn > 0 && !mentioned) {
+  const { known, unknown } = lotsIn(prompt);
+  const lowest = allLots()
+    .filter((l) => l.yield !== null)
+    .sort((a, b) => a.yield! - b.yield!)[0].id;
+  if (unknown.length) {
+    await s.say(`没有找到批次 ${unknown.join("、")}。近期批次是 ${allLots()[0].id} ~ ${allLots().at(-1)!.id}，良率最低的是 ${lowest}。`);
+    if (!known.length) return;
+  }
+  if (!known.length) {
+    if (turn > 0) {
+      await s.say(
+        "离线回放模式只演示预设的完整调查流程，不能回答自由追问。点「新调查」后在页头切到「在线」，就会由大模型实时调查并支持追问（需要服务端在 .env.local 里配置 ANTHROPIC_API_KEY 或 LLM_API_KEY）。你也可以点左侧另一个异常批次，看另一条调查路径。",
+      );
+      return;
+    }
+    if (!INVESTIGATE.test(prompt)) {
+      await s.say(SCOPE);
+      return;
+    }
+  }
+  s.asked = known;
+  // 优先查用户问的已测批次；问的全是在制批（或没写批次号）时，从良率最低的已测批次查起，再看它的影响范围有没有波及问的批次
+  const lotId = known.find((id) => getLot(id)!.binCounts) ?? lowest;
+  const wip = known.filter((id) => !getLot(id)!.binCounts);
+  const others = known.filter((id) => id !== lotId && !wip.includes(id));
+  if (!known.length) await s.say(`问题里没有写批次号，先从良率最低的 ${lotId} 查起。`);
+  if (wip.length) {
+    const where = wip.map((id) => `${id}（完成到 ${STEP_BY_ID[getLot(id)!.currentStep]?.name ?? getLot(id)!.currentStep}）`).join("、");
     await s.say(
-      "离线回放模式只演示预设的完整调查流程，不能回答自由追问。点「新调查」后在页头切到「在线」，就会由大模型实时调查并支持追问（需要服务端在 .env.local 里配置 ANTHROPIC_API_KEY 或 LLM_API_KEY）。你也可以点左侧另一个异常批次，看另一条调查路径。",
+      `${where}还在制，没有 CP 数据可分析。` + (!known.includes(lotId) ? `先从良率最低的已测批次 ${lotId} 查起，再看它的影响范围有没有波及 ${wip.join("、")}。` : `先查 ${lotId}，再看它的影响范围有没有波及 ${wip.join("、")}。`),
     );
-    return;
   }
-  let lotId = mentioned && getLot(mentioned) ? mentioned : "N3B417";
-  const lot = getLot(lotId)!;
-  if (!lot.binCounts) {
-    await s.say(`${lotId} 还在制（完成到 ${STEP_BY_ID[lot.currentStep]?.name ?? lot.currentStep}），没有 CP 数据可分析。先从良率最低的已测批次查起。`);
-    lotId = allLots().filter((l) => l.yield !== null).sort((a, b) => a.yield! - b.yield!)[0].id;
-  }
+  if (others.length) await s.say(`离线回放一次只走一条调查路径，先查 ${lotId}；${others.join("、")} 可以再单独问一次。`);
   try {
     if (lotId === "N3B409") await scratch(s, lotId);
     else if (lotId === "N3B412") await center(s, lotId);
@@ -408,7 +474,7 @@ export async function runReplay(prompt: string, turn: number, emit: Emit, signal
       const worst = sum.failBins.reduce((a: Json, b: Json) => (b.ratioToBaseline > a.ratioToBaseline ? b : a));
       await s.tool("analyze_wafer_maps", { lot_id: lotId });
       await s.say(
-        `${lotId} 良率 ${pct(sum.yield)}，基线 ${pct(sum.baselineYield)}。各 Bin 都在基线附近，偏离最大的是 ${BINS[worst.bin as BinId].name}（基线的 ${worst.ratioToBaseline} 倍），晶圆图上也没有成片的空间模式。这批是正常波动，不需要立案。可以看看 N3B417、N3B412 或 N3B409。`,
+        `${lotId} 良率 ${pct(sum.yield)}，基线 ${pct(sum.baselineYield)}。各 Bin 都在基线附近，偏离最大的是 ${BINS[worst.bin as BinId].name}（基线的 ${worst.ratioToBaseline} 倍），晶圆图上也没有成片的空间模式。这批是正常波动，不需要立案${wip.length ? `，也就谈不上波及 ${wip.join("、")}` : ""}。可以看看 N3B417、N3B412 或 N3B409。`,
       );
     }
   } catch (err) {

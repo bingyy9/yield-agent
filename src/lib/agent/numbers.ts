@@ -131,7 +131,8 @@ export const HEDGE = /推断|推算|估算|估计|预计|假设|可能|约|大�
 
 /** 同一句里的两个数做加减乘除能得到它，就算「推算」：比如 91.2 − 78.63 = 12.6 个百分点、12.62 / 1.09 = 11.6 倍 */
 export function derivable(t: Token, operands: number[]) {
-  const tol = 0.5 * 10 ** -t.decimals + 1e-9;
+  // 科学计数法的数按有效数字算误差：6.6×10⁻²⁴ 允许 ±0.05×10⁻²⁴，不能按绝对值 ±0.05，否则几乎任何两个数都能「算出」它
+  const tol = t.sci ? (Math.abs(t.value) * 0.5 * 10 ** -t.decimals) / Number(t.raw.match(/\d+(?:\.\d+)?/)![0]) : 0.5 * 10 ** -t.decimals + 1e-9;
   for (let i = 0; i < operands.length; i++)
     for (let j = 0; j < operands.length; j++) {
       if (i === j) continue;
@@ -158,8 +159,9 @@ export function traceNumbers(text: string, pool: Pool) {
   let offset = 0;
   for (const sentence of sentences(text)) {
     const toks = tokenize(sentence);
-    const operands = toks.filter((t) => t.kind === "number").map((t) => t.value);
     for (const t of toks) {
+      // 参与推算的是同一句里的「其他」数：把它自己也算进去的话，句子里只要有个 0 或 1，X − 0、X ÷ 1 就能「算出」任何编造的 X
+      const operands = toks.filter((o) => o.kind === "number" && o !== t).map((o) => o.value);
       if (trivial(t)) continue;
       out.total++;
       const at = { raw: t.raw, context: context(text, offset + t.index, t.raw.length) };

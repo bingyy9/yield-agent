@@ -218,21 +218,24 @@ export function lotSegments(text: string): { id: string; seg: string }[] {
 }
 
 /**
- * 一段里逐个列出的片号：「片号 1、4、7」「slot 3、6」「slot 2/6/10」「#3、#6」。写成范围（1~13）的不算。
+ * 一段里逐个列出的片号：「片号 1、4、7」「slot 3、6」「slot 2/6/10」「#3、#6」。写成范围（1~13）或省略写法（1,3,…,25）的不算。
  * 片号最多两位数：「片号 1、4，2026-10-22 过站」里的 2026 不能被当成下一个片号；
  * 后面跟着「片」的是片数：「slot 4,8,12，6 片」里的 6 不是片号。
  * total 是紧跟在后面的「共 N 片」，没写就是 null；隔着右括号的不算（「…22）共 25 片」是几批的合计）。
- * partial：前面写了「其中 / 包括」，只是挑几片来说，不是完整清单。
+ * partial：前面写了「其中 / 包括」或后面跟着「等」，只是挑几片来说，不是完整清单。
  */
 export function slotListsIn(seg: string): { slots: number[]; total: number | null; partial: boolean }[] {
   const out: { slots: number[]; total: number | null; partial: boolean }[] = [];
   for (const m of seg.matchAll(/(?:(?:片号|slot)\s*[:：为]?\s*#?|#)\s*\d{1,2}(?!\d)(?:\s*[,，、/]\s*#?\s*\d{1,2}(?!\d)(?!\s*片))+/gi)) {
     const end = m.index! + m[0].length;
-    if (/^\s*[…~～\-至到]/.test(seg.slice(end, end + 3)) || /[…~～]/.test(m[0])) continue;
+    const after = seg.slice(end, end + 6);
+    // 后面接省略号的是简写，不是完整清单：「slot 1,3,…,25」「片号 1、4、7…25」（日志 203811）
+    if (/^\s*[,，、/]?\s*(?:[…⋯~～\-至到]|\.{2,})/.test(after) || /[…~～]/.test(m[0])) continue;
     const slots = [...new Set([...m[0].replace(/^(?:片号|slot)/i, "").matchAll(/\d+/g)].map((x) => +x[0]))];
     const total = seg.slice(end).match(/^[^。；;\n）)]{0,4}?(?:共\s*)?(\d+)\s*片/);
-    const partial = /(?:其中|包括|包含)[^，,；;。]{0,6}$/.test(seg.slice(0, m.index));
-    out.push({ slots, total: total ? +total[1] : null, partial });
+    const partial = /(?:其中|包括|包含)[^，,；;。]{0,6}$/.test(seg.slice(0, m.index)) || /^\s*等/.test(after);
+    // 只挑了几片说的，后面的「共 N 片」是整批的片数（「1、4、7 等 9 片」），不拿来和列出的个数比
+    out.push({ slots, total: total && !partial ? +total[1] : null, partial });
   }
   return out;
 }

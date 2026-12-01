@@ -121,6 +121,9 @@ async function buildTests(): Promise<Test[]> {
   // 日志 160116：批次号后面先写了异常窗口「10-13 至 10-18」，后面才是「过站日 10-15」
   const window412 = (pass: string) => edit(dep.draft, (d) => (d.d3_containment[0] = `受影响批次 N3B412（DEP-11 B 腔 2026-10-13 至 2026-10-18 窗口内 TiN 顶电极沉积过站，过站日 ${pass}）：扣留该批 13 片 slot 1、3、5、7、9、11、13、15、17、19、21、23、25 的 CP 判级`));
   add(W, "批次号后先写异常窗口「A 至 B」，再写「过站日」", dep, window412("2026-10-15"), "pass");
+  add(W, "片号省略写成「slot 1,3,…,25」（日志 203811）", dep, edit(dep.draft, (d) => d.evidence.push("find_exposed_lots(DEP-11/B, 2026-10-13~2026-10-18)：仅 N3B412 一批 13 片（slot 1,3,…,25），无在制批次")), "pass");
+  add(W, "片号省略写成「片号 1、4、7...25」", etch, setD3(n425, "扣留在制批 N3B425，片号 1、4、7...25，共 9 片"), "pass");
+  add(W, "片号写成「片号 1、4、7 等 9 片」", etch, setD3(n425, "扣留在制批 N3B425 片号 1、4、7 等 9 片"), "pass");
   add(W, "过站日期写成「10/22」", etch, setD3(n425, "N3B425（10/22 过站）扣留，slot 1、4、7、10、13、16、19、22、25"), "pass");
   add(W, "设备日志时间写成「10-14 08:10」", etch, edit(etch.draft, (d) => d.evidence.push("10-14 08:10 更换聚焦环，13:40 有条件放行（query_equipment_log）")), "pass");
   add(W, "失效率写成小数 0.0779",etch, edit(etch.draft, (d) => (d.d2_problem = d.d2_problem.replace("7.79%", "0.0779"))), "pass");
@@ -199,6 +202,7 @@ async function buildTests(): Promise<Test[]> {
   add(E, "lot_ids 多了对照组 N3B401", dep, edit(dep.draft, (d) => d.lot_ids.push("N3B401")), "lots");
   add(E, "N3B425 片号写成 3、6、9（抄成别的批）", etch, setD3(n425, "扣留在制批 N3B425 片号 3、6、9、12、15、18、21、24"), "lots");
   add(E, "N3B425 只列了 3 片又没说「其中」", etch, setD3(n425, "扣留在制批 N3B425 片号 1、4、7"), "lots");
+  add(E, "片号带「等」但抄成别的批：3、6、9 等", etch, setD3(n425, "扣留在制批 N3B425 片号 3、6、9 等 9 片"), "lots");
   add(E, "列了 9 个片号却写共 8 片", etch, setD3(n425, "N3B425 片号 1、4、7、10、13、16、19、22、25 共 8 片扣留"), "lots");
   add(E, "总片数写错：共 7 批 66 片", etch, edit(etch.draft, (d) => d.d3_containment.unshift("影响范围：共 7 批 66 片")), "lots");
   add(E, "在制批数写错：在制 4 批", etch, edit(etch.draft, (d) => d.d3_containment.unshift("在制 4 批全部扣留")), "lots");

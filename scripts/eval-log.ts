@@ -563,6 +563,7 @@ async function evaluate(file: string): Promise<Result> {
     };
     const exact = new Set<string>();
     const targets = new Map<string, Call>();
+    const splits = new Set<string>(); // 每个量测目标用过的 split_date
     const deduct = (n: number, why: string) => {
       s.score! -= n;
       s.items.push({ ok: false, label: why, got: -n, max: 0 });
@@ -592,9 +593,13 @@ async function evaluate(file: string): Promise<Result> {
       }
       const k = `${c.name}${stable(c.input)}`;
       const tk = target(c);
+      const split = c.name === "query_inline_metrology" && c.input.split_date ? `${tk}@${str(c.input.split_date)}` : null;
       if (exact.has(k)) {
         c.flags.push("完全重复");
         deduct(2, `#${c.n} ${c.name} 和之前的调用参数完全一样`);
+      } else if (split && !splits.has(split) && targets.has(`${c.name}:${tk}`)) {
+        // 换了一个没用过的 split_date：问的是新问题（比如查到换件日期后，看换件前后有没有变好），提示词允许，不扣分
+        c.flags.push("换分界重查");
       } else if (tk !== null && targets.has(`${c.name}:${tk}`)) {
         c.flags.push("同目标重查");
         const prev = targets.get(`${c.name}:${tk}`)!;
@@ -603,6 +608,7 @@ async function evaluate(file: string): Promise<Result> {
         deduct(1, `#${c.n} ${c.name} 又查了 ${tk}（#${prev.n} 查过，只改了 ${changed.join("、") || "参数"}）`);
       }
       exact.add(k);
+      if (split) splits.add(split);
       if (tk !== null && !targets.has(`${c.name}:${tk}`)) targets.set(`${c.name}:${tk}`, c);
 
       if (rootStep && (c.name === "query_equipment_log" || c.name === "query_inline_metrology") && c.input.tool_id) {
